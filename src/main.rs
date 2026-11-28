@@ -1682,6 +1682,8 @@ fn doctor_command(
         .as_ref()
         .is_ok_and(|t| doctor::custom_command_resolves(&t.program));
     let target_row = doctor::check_mpv_target(&target, installed, custom_resolves);
+    // Set once a `--fix` notice is printed, so the report starts on its own block.
+    let mut noticed = false;
     let mut script_row = None;
     let mut mpv_issues = Vec::new();
 
@@ -1744,6 +1746,7 @@ fn doctor_command(
             match doctor::install_script(script_path) {
                 Ok(()) => {
                     println!("✓ fixed: mpv script installed for {label} mpv");
+                    noticed = true;
                     outcome = doctor::check_tsuzuki_lua(target);
                 }
                 Err(e) => {
@@ -1755,6 +1758,7 @@ fn doctor_command(
         mpv_issues.extend(doctor::check_mpv_log_dirs(&script_log::mpv_log_dirs(home)));
     } else if fix {
         println!("⚠ nothing to fix — mpv not found");
+        noticed = true;
     }
     let mut sections = vec![doctor::mpv_section(target_row, script_row, mpv_issues)];
 
@@ -1828,6 +1832,7 @@ fn doctor_command(
         for name in &names {
             println!("    {name}");
         }
+        noticed = true;
         doctor::forget_orphans(&mut state, &orphans);
         if let Err(e) = state::write(state_path, &state) {
             return fail(&format!(
@@ -1858,6 +1863,9 @@ fn doctor_command(
         issues: Vec::new(),
     });
 
+    if noticed {
+        println!();
+    }
     println!("{}", doctor::render_sections(&sections));
     println!();
     println!("{}", doctor::summary_line(&sections));

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use crate::ani_cli::{self, History, TitleProblem};
 use crate::config::Config;
-use crate::mpv::{self, Installed, Kind, ResolveError, Target};
+use crate::mpv::{self, ChosenBy, Installed, Kind, ResolveError, Target};
 use crate::roots;
 use crate::series;
 use crate::state::State;
@@ -172,8 +172,9 @@ pub fn mpv_section(
 // --- 1a. mpv target ---
 
 /// Reports the mpv `mpv::resolve` picked. A custom target's program
-/// must exist (`custom_resolves`). Other detected installs become one
-/// `→` line saying how to pin them.
+/// must exist (`custom_resolves`). When the pick was automatic, another
+/// detected install becomes one `→` line saying how to pin it; a pinned
+/// target is the user's choice and names nothing else.
 pub fn check_mpv_target(
     target: &Result<Target, ResolveError>,
     installed: Installed,
@@ -208,25 +209,18 @@ pub fn check_mpv_target(
     }
 
     let result = CheckResult::ok("mpv", target.kind.label());
+    if target.chosen_by != ChosenBy::Auto {
+        return result;
+    }
 
-    let others: Vec<Kind> = [
-        (Kind::Native, installed.native),
-        (Kind::Flatpak, installed.flatpak),
-    ]
-    .into_iter()
-    .filter(|&(kind, present)| present && kind != target.kind)
-    .map(|(kind, _)| kind)
-    .collect();
-    match others.as_slice() {
-        [] => result,
-        [kind] => result.with_action(format!(
+    // Auto picks native first, so the only other install it can skip is Flatpak.
+    match target.kind {
+        Kind::Native if installed.flatpak => result.with_action(format!(
             "also found: {} mpv; to use it, set [mpv] install = \"{}\"",
-            kind.label(),
-            install_key(*kind)
+            Kind::Flatpak.label(),
+            install_key(Kind::Flatpak)
         )),
-        _ => result.with_action(
-            "also found: native and Flatpak mpv; to use one, set [mpv] install = \"native\" or \"flatpak\"",
-        ),
+        _ => result,
     }
 }
 
@@ -565,25 +559,10 @@ pub struct AniCliFacts<'a> {
     pub stale: &'a [Orphan],
 }
 
-/// The ani-cli section: the history as headline, then the program, its menu,
-/// and anything that keeps watched shows from being tracked. Only runs while
-/// the source is on.
+/// The ani-cli section: the first missing program (ani-cli, then its menu) as
+/// a failing headline, else "ready"; then the history and anything that keeps
+/// watched shows from being tracked. Only runs while the source is on.
 pub fn check_ani_cli(facts: &AniCliFacts) -> Section {
-    let headline = match (facts.history_path, facts.history) {
-        (_, Some(history)) => {
-            let n = history.entries.len();
-            let noun = if n == 1 { "show" } else { "shows" };
-            CheckResult::ok("ani-cli history", format!("{n} {noun} in history"))
-        }
-        (Some(path), None) => CheckResult::warn(
-            "ani-cli history",
-            format!("history not readable at {}", path.display()),
-        )
-        .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
-        (None, None) => CheckResult::warn("ani-cli history", "history location unknown")
-            .with_action("set [ani_cli] history_path in config.toml"),
-    };
-
     let mut issues = Vec::new();
     if !facts.command_resolves {
         issues.push(
@@ -596,6 +575,26 @@ pub fn check_ani_cli(facts: &AniCliFacts) -> Section {
             CheckResult::fail("ani-cli menu", format!("menu `{}` not found", facts.menu))
                 .with_action("install it (ani-cli needs a menu program), or set ANI_CLI_MENU"),
         );
+    }
+    let headline = if issues.is_empty() {
+        CheckResult::ok("ani-cli", "ready")
+    } else {
+        issues.remove(0)
+    };
+
+    match (facts.history_path, facts.history) {
+        (_, Some(_)) => {}
+        (Some(path), None) => issues.push(
+            CheckResult::warn(
+                "ani-cli history",
+                format!("history not readable at {}", path.display()),
+            )
+            .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
+        ),
+        (None, None) => issues.push(
+            CheckResult::warn("ani-cli history", "history location unknown")
+                .with_action("set [ani_cli] history_path in config.toml"),
+        ),
     }
 
     if let Some(player) = facts.player_env.filter(|p| !p.contains("mpv")) {
@@ -680,7 +679,6 @@ pub fn check_mal_auth(status: &crate::mal::TokenStatus) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mpv::ChosenBy;
     use crate::state::{SeriesRecord, Status};
     use std::fs as std_fs;
     use std::time::Duration;
@@ -898,13 +896,8 @@ mod tests {
     }
 
     #[test]
-    fn mpv_target_pinned_flatpak_with_native_present_names_how_to_pin_native() {
-        let t = Ok(target(Kind::Flatpak, ChosenBy::Pinned, None));
-        assert_eq!(
-            check_mpv_target(&t, BOTH, false),
-            CheckResult::ok("mpv", "Flatpak")
-                .with_action("also found: native mpv; to use it, set [mpv] install = \"native\"")
-        );
+    fn mpv_target_auto_flatpak_alone_is_ok_with_no_also_found_line() {
+        let t = Ok(target(Kind::Flatpak, ChosenBy::Auto, None));
         assert_eq!(
             check_mpv_target(&t, FLATPAK, false),
             CheckResult::ok("mpv", "Flatpak")
@@ -912,18 +905,21 @@ mod tests {
     }
 
     #[test]
-    fn mpv_target_custom_resolving_lists_both_other_installs() {
-        let t = Ok(target(Kind::Custom, ChosenBy::Pinned, None));
-        assert_eq!(
-            check_mpv_target(&t, BOTH, true),
-            CheckResult::ok("mpv", "custom").with_action(
-                "also found: native and Flatpak mpv; to use one, set [mpv] install = \"native\" or \"flatpak\""
-            )
-        );
-        assert_eq!(
-            check_mpv_target(&t, NONE, true),
-            CheckResult::ok("mpv", "custom")
-        );
+    fn mpv_target_pinned_never_names_the_other_installs() {
+        for (kind, label, custom_resolves) in [
+            (Kind::Native, "native", false),
+            (Kind::Flatpak, "Flatpak", false),
+            (Kind::Custom, "custom", true),
+        ] {
+            let t = Ok(target(kind, ChosenBy::Pinned, None));
+            for installed in [NONE, NATIVE, FLATPAK, BOTH] {
+                assert_eq!(
+                    check_mpv_target(&t, installed, custom_resolves),
+                    CheckResult::ok("mpv", label),
+                    "{kind:?} {installed:?}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1697,57 +1693,74 @@ mod tests {
     }
 
     #[test]
-    fn ani_cli_checks_for_a_healthy_setup_are_one_headline_with_the_show_count() {
+    fn ani_cli_checks_for_a_healthy_setup_are_ready_whatever_the_history_size() {
         let two = hist(&["Blue Lock", "Yasuke"]);
         let one = hist(&["Blue Lock"]);
         let none = hist(&[]);
 
-        for (history, expected) in [
-            (&two, "2 shows in history"),
-            (&one, "1 show in history"),
-            (&none, "0 shows in history"),
-        ] {
+        for history in [&two, &one, &none] {
             assert_eq!(
                 check_ani_cli(&healthy(history, Path::new("/h/ani-hsts"))),
-                ani_section(CheckResult::ok("ani-cli history", expected), vec![])
+                ani_section(CheckResult::ok("ani-cli", "ready"), vec![])
             );
         }
     }
 
     #[test]
-    fn ani_cli_checks_fail_for_a_missing_program_or_menu_with_the_fix() {
+    fn ani_cli_checks_a_missing_program_is_the_failing_headline_above_the_other_issues() {
         let history = hist(&["Blue Lock"]);
         let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
         facts.command_resolves = false;
         facts.menu_resolves = false;
         facts.menu = "rofi";
+        facts.history = None;
 
         assert_eq!(
             check_ani_cli(&facts),
             ani_section(
-                CheckResult::ok("ani-cli history", "1 show in history"),
+                CheckResult::fail("ani-cli", "`ani-cli` not found")
+                    .with_action("install ani-cli, or set [ani_cli] command in config.toml"),
                 vec![
-                    CheckResult::fail("ani-cli", "`ani-cli` not found")
-                        .with_action("install ani-cli, or set [ani_cli] command in config.toml"),
                     CheckResult::fail("ani-cli menu", "menu `rofi` not found").with_action(
                         "install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
                     ),
+                    CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
+                        .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
                 ]
             )
         );
     }
 
     #[test]
-    fn ani_cli_checks_warn_when_the_history_cannot_be_read() {
+    fn ani_cli_checks_a_missing_menu_alone_is_the_failing_headline_never_ready() {
+        let history = hist(&["Blue Lock"]);
+        let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
+        facts.menu_resolves = false;
+        facts.menu = "rofi";
+
+        assert_eq!(
+            check_ani_cli(&facts),
+            ani_section(
+                CheckResult::fail("ani-cli menu", "menu `rofi` not found")
+                    .with_action("install it (ani-cli needs a menu program), or set ANI_CLI_MENU"),
+                vec![]
+            )
+        );
+    }
+
+    #[test]
+    fn ani_cli_checks_an_unreadable_history_is_a_warning_under_ready() {
         let history = hist(&[]);
         let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
         facts.history = None;
         assert_eq!(
             check_ani_cli(&facts),
             ani_section(
-                CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
-                    .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
-                vec![]
+                CheckResult::ok("ani-cli", "ready"),
+                vec![
+                    CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
+                        .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
+                ]
             )
         );
 
@@ -1755,9 +1768,11 @@ mod tests {
         assert_eq!(
             check_ani_cli(&facts),
             ani_section(
-                CheckResult::warn("ani-cli history", "history location unknown")
-                    .with_action("set [ani_cli] history_path in config.toml"),
-                vec![]
+                CheckResult::ok("ani-cli", "ready"),
+                vec![
+                    CheckResult::warn("ani-cli history", "history location unknown")
+                        .with_action("set [ani_cli] history_path in config.toml"),
+                ]
             )
         );
     }

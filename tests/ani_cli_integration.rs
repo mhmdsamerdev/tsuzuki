@@ -863,7 +863,7 @@ mod doctor {
         assert!(run(home, &["add", "ani-cli"]).status.success());
         assert_eq!(
             section(&doctor(home, &bin, &[]), "ani-cli"),
-            "ani-cli      ✓ 1 show in history"
+            "ani-cli      ✓ ready"
         );
     }
 
@@ -880,8 +880,7 @@ mod doctor {
         assert!(!output.status.success());
         assert_eq!(
             section(&output, "ani-cli"),
-            "ani-cli      ✓ 1 show in history\n\
-             \x20            ✗ `ani-cli` not found\n\
+            "ani-cli      ✗ `ani-cli` not found\n\
              \x20              → install ani-cli, or set [ani_cli] command in config.toml\n\
              \x20            ✗ menu `fzf` not found\n\
              \x20              → install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
@@ -906,19 +905,16 @@ mod doctor {
         let report = doctor(home, &bin, &[]);
         assert_eq!(
             section(&report, "ani-cli"),
-            "ani-cli      ✓ 1 show in history\n\
+            "ani-cli      ✓ ready\n\
              \x20            ⚠ 1 show no longer in history\n\
              \x20              → tsuzuki doctor --fix --forget-orphans"
         );
         assert!(!stdout_of(&report).contains("Blue Lock"), "count only");
 
         let fixed = doctor(home, &bin, &["--fix", "--forget-orphans"]);
-        assert!(stdout_of(&fixed).contains("✓ removed 1 stale record\n    Blue Lock\n"));
+        assert!(stdout_of(&fixed).contains("✓ removed 1 stale record\n    Blue Lock\n\nmpv "));
         // A run that removes records reports that, not a stale row.
-        assert_eq!(
-            section(&fixed, "ani-cli"),
-            "ani-cli      ✓ 1 show in history"
-        );
+        assert_eq!(section(&fixed, "ani-cli"), "ani-cli      ✓ ready");
         let state = state_text(home);
         assert!(!state.contains("Blue Lock"), "{state}");
         assert!(state.contains("Yasuke"), "{state}");
@@ -940,7 +936,8 @@ mod doctor {
         assert_eq!(
             section(&output, "ani-cli"),
             format!(
-                "ani-cli      ⚠ history not readable at {}\n\
+                "ani-cli      ✓ ready\n\
+                 \x20            ⚠ history not readable at {}\n\
                  \x20              → watch something with ani-cli, or set [ani_cli] history_path",
                 home.join(".local/state/ani-cli/ani-hsts").display()
             )
@@ -958,12 +955,11 @@ mod doctor {
 
         assert_eq!(
             section(&doctor_with_menu(home, &bin, "rofi"), "ani-cli"),
-            "ani-cli      ✓ 1 show in history"
+            "ani-cli      ✓ ready"
         );
         assert_eq!(
             section(&doctor_with_menu(home, &bin, ""), "ani-cli"),
-            "ani-cli      ✓ 1 show in history\n\
-             \x20            ✗ menu `fzf` not found\n\
+            "ani-cli      ✗ menu `fzf` not found\n\
              \x20              → install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
         );
     }

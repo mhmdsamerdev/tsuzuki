@@ -325,8 +325,8 @@ fn an_unsupported_install_value_is_a_config_error() {
 // --- doctor ---
 
 #[test]
-fn doctor_checks_and_fixes_only_the_target_and_names_other_installs() {
-    let env = Env::new("install = \"native\"\n");
+fn doctor_checks_and_fixes_only_the_auto_target_and_names_other_installs() {
+    let env = Env::new("install = \"auto\"\n");
     env.install_flatpak();
 
     let before = stdout(&env.run(&["doctor"]));
@@ -341,7 +341,7 @@ fn doctor_checks_and_fixes_only_the_target_and_names_other_installs() {
 
     let fix = env.run(&["doctor", "--fix"]);
     assert!(
-        stdout(&fix).contains("✓ fixed: mpv script installed for native mpv\n"),
+        stdout(&fix).contains("✓ fixed: mpv script installed for native mpv\n\nmpv "),
         "{}",
         stdout(&fix)
     );
@@ -357,6 +357,22 @@ fn doctor_checks_and_fixes_only_the_target_and_names_other_installs() {
         "mpv          ✓ native, script up to date\n\
          \x20              → also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"",
         "{after}"
+    );
+}
+
+#[test]
+fn doctor_pinned_target_never_names_other_installs() {
+    let env = Env::new("install = \"native\"\n");
+    env.install_flatpak();
+
+    let out = stdout(&env.run(&["doctor"]));
+
+    assert_eq!(
+        section(&out, "mpv"),
+        "mpv          ✓ native\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
+        "{out}"
     );
 }
 
@@ -386,7 +402,6 @@ fn doctor_custom_with_script_path_checks_and_fixes_that_path() {
     assert_eq!(
         section(&before, "mpv"),
         "mpv          ✓ custom\n\
-         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
          \x20            ✗ script not installed\n\
          \x20              → tsuzuki doctor --fix",
         "{before}"
@@ -407,7 +422,6 @@ fn doctor_custom_without_script_path_warns_not_verified_and_does_not_fail_for_it
     assert_eq!(
         section(&text, "mpv"),
         "mpv          ✓ custom\n\
-         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
          \x20            ⚠ script not verified\n\
          \x20              → set [mpv] script_path in config.toml",
         "{text}"
@@ -762,7 +776,6 @@ fn doctor_flatpak_with_host_read_only_access_adds_no_row() {
     assert_eq!(
         section(&stdout(&out), "mpv"),
         "mpv          ✓ Flatpak\n\
-         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
          \x20            ✗ script not installed\n\
          \x20              → tsuzuki doctor --fix",
         "accessible folders add no row"
