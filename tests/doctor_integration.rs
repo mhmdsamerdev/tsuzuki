@@ -8,6 +8,23 @@ fn tsuzuki_bin() -> &'static str {
     env!("CARGO_BIN_EXE_tsuzuki")
 }
 
+/// One report section: its labelled line and the indented lines under it.
+fn section(stdout: &str, label: &str) -> String {
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        if lines.is_empty() {
+            if line.starts_with(&format!("{label} ")) {
+                lines.push(line);
+            }
+        } else if line.starts_with(' ') {
+            lines.push(line);
+        } else {
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
 fn run(home: &Path, args: &[&str]) -> std::process::Output {
     Command::new(tsuzuki_bin())
         .args(args)
@@ -61,24 +78,21 @@ updated_at = 1
         !stdout.contains("watch-later") && !stdout.contains("mpv config"),
         "mpv.conf and watch_later are no longer checked, got:\n{stdout}"
     );
-    assert!(
-        stdout.contains("⚠ stale records — 1 (series folder moved or deleted)\n    GoneSeries\n"),
-        "must report the stale records check as a warning, got:\n{stdout}"
+    assert_eq!(
+        section(&stdout, "Library"),
+        "Library      ✓ 1 folder\n\
+         \x20            ⚠ 1 show no longer on disk\n\
+         \x20              → tsuzuki doctor --fix --forget-orphans",
+        "must count the stale record with the exact clearing command, got:\n{stdout}"
     );
     assert!(
-        stdout.contains("GoneSeries"),
-        "must name the orphaned series, got:\n{stdout}"
+        !stdout.contains("GoneSeries") && !stdout.contains("StillHere"),
+        "the report counts stale records without naming series, got:\n{stdout}"
     );
-    assert!(
-        stdout.contains("tsuzuki doctor --fix --forget-orphans"),
-        "must hand back the exact clearing command, got:\n{stdout}"
-    );
-    assert!(
-        !stdout.contains("StillHere"),
-        "a series whose folder still exists must never be reported as orphaned, got:\n{stdout}"
-    );
-    assert!(
-        stdout.contains("✓ MyAnimeList — not set up (optional)"),
+    assert_eq!(
+        section(&stdout, "MyAnimeList"),
+        "MyAnimeList  ✓ not set up (optional)\n\
+         \x20              → tsuzuki sync login",
         "Phase 8a-correction: an unset [mal] client_id now resolves to the built-in default \
          client_id (no per-user registration required), so a fresh $HOME with no mal_token.toml \
          must report the real mal-auth check as optional and not set up (OK) — not \"not configured\" \
@@ -94,8 +108,9 @@ updated_at = 1
         "must print what it's about to delete, got:\n{fix_stdout}"
     );
 
-    assert!(
-        !fix_stdout.contains("⚠ stale records"),
+    assert_eq!(
+        section(&fix_stdout, "Library"),
+        "Library      ✓ 1 folder",
         "a cleared record must not be reported as still stale, got:\n{fix_stdout}"
     );
 
@@ -198,8 +213,9 @@ fn doctor_warns_about_a_future_dated_entry_without_touching_state() {
     let stdout = String::from_utf8_lossy(&doctor.stdout);
 
     assert!(
-        stdout.contains(
-            "⚠ mpv timestamps — 1 entry dated in the future, which can reactivate dropped series\n  → check the system clock"
+        section(&stdout, "mpv").contains(
+            "\n             ⚠ 1 log entry dated in the future, which can reactivate dropped series\n\
+             \x20              → check the system clock"
         ),
         "got:\n{stdout}"
     );
@@ -220,7 +236,7 @@ fn doctor_omits_timestamps_line_when_no_entry_is_in_the_future() {
     let doctor = run(home, &["doctor"]);
     let stdout = String::from_utf8_lossy(&doctor.stdout);
 
-    assert!(!stdout.contains("mpv timestamps"), "got:\n{stdout}");
+    assert!(!stdout.contains("in the future"), "got:\n{stdout}");
 }
 
 /// A temp `HOME` with Flatpak mpv pinned, `~/Anime/Show/ep01.mkv` a symlink to
@@ -284,12 +300,17 @@ fn doctor_warns_when_flatpak_mpv_cannot_see_the_folder_an_episode_symlink_points
     let out = doctor_stdout_with_fake_flatpak(&home);
 
     let storage = home.join("storage");
-    assert!(
-        out.contains(&format!(
-            "⚠ mpv permissions — mpv can't see: {}\n  → flatpak override --user --filesystem={}:ro io.mpv.Mpv\n",
+    assert_eq!(
+        section(&out, "mpv"),
+        format!(
+            "mpv          ✓ Flatpak\n\
+             \x20            ✗ script not installed\n\
+             \x20              → tsuzuki doctor --fix\n\
+             \x20            ⚠ can't see: {}\n\
+             \x20              → flatpak override --user --filesystem={}:ro io.mpv.Mpv",
             storage.display(),
             storage.display()
-        )),
+        ),
         "{out}"
     );
 }
@@ -301,8 +322,11 @@ fn doctor_accepts_flatpak_access_when_the_symlink_target_is_visible() {
 
     let out = doctor_stdout_with_fake_flatpak(&home);
 
-    assert!(
-        out.contains("✓ mpv permissions — tracked directories accessible\n"),
-        "{out}"
+    assert_eq!(
+        section(&out, "mpv"),
+        "mpv          ✓ Flatpak\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
+        "accessible folders add no row, got:\n{out}"
     );
 }

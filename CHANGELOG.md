@@ -2,6 +2,10 @@
 
 All notable changes to Tsuzuki are documented here.
 
+## [Unreleased]
+
+- `doctor` groups its report into mpv, Library, ani-cli and MyAnimeList, shows only what needs attention, and counts stale records instead of listing them.
+
 ## [v0.2.1]
 
 - `start`/`resume` show the episode file relative to its series folder instead of the full path.

@@ -1,5 +1,5 @@
 //! Manual `#[ignore]`d test of `tsuzuki sync login` against the live MAL API.
-//! Approve the login in the browser within 2 minutes; it then checks `doctor` reports `mal-auth` `OK`.
+//! Approve the login in the browser within 2 minutes; it then checks `doctor` reports MyAnimeList signed in.
 //!
 //! ```sh
 //! cargo test --test mal_login_integration -- --ignored --nocapture
@@ -94,8 +94,8 @@ redirect_port = 8734
     let doctor = run(home, &["doctor"]);
     let stdout = String::from_utf8_lossy(&doctor.stdout);
     assert!(
-        stdout.contains("mal-auth") && stdout.contains("OK") && stdout.contains("token valid"),
-        "expected doctor to report a valid mal-auth token after a real login, got:\n{stdout}"
+        stdout.contains("\nMyAnimeList  ✓ signed in\n"),
+        "expected doctor to report MyAnimeList signed in after a real login, got:\n{stdout}"
     );
 
     println!("Real login flow succeeded end to end.");

@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 use crate::ani_cli::{self, History, TitleProblem};
 use crate::config::Config;
-use crate::mpv::{self, ChosenBy, Installed, Kind, ResolveError, Target};
+use crate::mpv::{self, Installed, Kind, ResolveError, Target};
 use crate::roots;
 use crate::series;
 use crate::state::State;
@@ -30,16 +30,14 @@ pub enum Level {
     Fail,
 }
 
-/// One report line: a short label and result, with an optional `action`
-/// (the single next step that resolves the check). No implementation detail
-/// such as paths or counts.
+/// One check's result: a short label, a level and message, and an optional
+/// `action` (the single next step that resolves the check). No implementation
+/// detail such as paths or counts.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckResult {
     pub label: String,
     pub level: Level,
     pub message: String,
-    /// Extra lines (e.g. one name per item), printed indented under the row.
-    pub details: Vec<String>,
     pub action: Option<String>,
 }
 
@@ -49,7 +47,6 @@ impl CheckResult {
             label: label.into(),
             level: Level::Ok,
             message: message.into(),
-            details: Vec::new(),
             action: None,
         }
     }
@@ -58,7 +55,6 @@ impl CheckResult {
             label: label.into(),
             level: Level::Warn,
             message: message.into(),
-            details: Vec::new(),
             action: None,
         }
     }
@@ -67,7 +63,6 @@ impl CheckResult {
             label: label.into(),
             level: Level::Fail,
             message: message.into(),
-            details: Vec::new(),
             action: None,
         }
     }
@@ -77,63 +72,106 @@ impl CheckResult {
         self.action = Some(action.into());
         self
     }
+}
 
-    /// Attaches indented lines shown under the row.
-    pub fn with_details(mut self, details: Vec<String>) -> Self {
-        self.details = details;
-        self
-    }
-
-    /// `✓ label — message`, then any indented detail lines, then an indented
-    /// `→ action` line when set.
-    pub fn render(&self) -> String {
-        let symbol = match self.level {
+impl Level {
+    fn symbol(self) -> &'static str {
+        match self {
             Level::Ok => "✓",
             Level::Warn => "⚠",
             Level::Fail => "✗",
-        };
-        let mut out = format!("{symbol} {} — {}", self.label, self.message);
-        for line in &self.details {
-            out.push_str("\n    ");
-            out.push_str(line);
         }
-        if let Some(action) = &self.action {
-            out.push_str("\n  → ");
-            out.push_str(action);
-        }
-        out
     }
 }
 
-/// Folds same-category checks into one row. The worst level wins
-/// (`Fail` > `Warn` > `Ok`) using the first offender's message and action; an
-/// all-`Ok` group uses `ok_message`.
-pub fn combine(label: impl Into<String>, ok_message: &str, results: &[CheckResult]) -> CheckResult {
-    let label = label.into();
-    if let Some(worst) = results.iter().find(|r| r.level == Level::Fail) {
-        return CheckResult {
-            label,
-            level: Level::Fail,
-            message: worst.message.clone(),
-            details: worst.details.clone(),
-            action: worst.action.clone(),
-        };
+/// One part of the report (mpv, Library, ani-cli, MyAnimeList): a headline
+/// always shown, then only the issues that aren't `Ok`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Section {
+    pub label: &'static str,
+    pub headline: CheckResult,
+    pub issues: Vec<CheckResult>,
+}
+
+impl Section {
+    /// The rows that are printed: the headline, then every non-`Ok` issue.
+    pub fn shown(&self) -> impl Iterator<Item = &CheckResult> {
+        std::iter::once(&self.headline).chain(self.issues.iter().filter(|r| r.level != Level::Ok))
     }
-    if let Some(worst) = results.iter().find(|r| r.level == Level::Warn) {
-        return CheckResult {
-            label,
-            level: Level::Warn,
-            message: worst.message.clone(),
-            details: worst.details.clone(),
-            action: worst.action.clone(),
-        };
+}
+
+/// The sections as an aligned block: each label padded to the longest one,
+/// with every shown row's symbol and action in one column under it.
+pub fn render_sections(sections: &[Section]) -> String {
+    let width = sections.iter().map(|s| s.label.len()).max().unwrap_or(0) + 2;
+    let indent = " ".repeat(width);
+    let mut lines = Vec::new();
+    for section in sections {
+        for (i, row) in section.shown().enumerate() {
+            let lead = if i == 0 {
+                format!("{:width$}", section.label)
+            } else {
+                indent.clone()
+            };
+            lines.push(format!("{lead}{} {}", row.level.symbol(), row.message));
+            if let Some(action) = &row.action {
+                lines.push(format!("{indent}  → {action}"));
+            }
+        }
     }
-    CheckResult::ok(label, ok_message)
+    lines.join("\n")
+}
+
+/// The closing verdict: `Fail` rows are problems, `Warn` rows are to review.
+pub fn summary_line(sections: &[Section]) -> String {
+    let count = |level| {
+        sections
+            .iter()
+            .flat_map(Section::shown)
+            .filter(|r| r.level == level)
+            .count()
+    };
+    let (fails, warns) = (count(Level::Fail), count(Level::Warn));
+    let mut out = match fails {
+        0 => "Everything works".to_string(),
+        1 => "1 problem needs fixing".to_string(),
+        n => format!("{n} problems need fixing"),
+    };
+    if warns > 0 {
+        out.push_str(&format!(" · {warns} to review"));
+    }
+    out.push('.');
+    out
+}
+
+/// The mpv section: the target as headline, folding a current script into it
+/// ("Flatpak, script up to date"); anything else about the script, the log
+/// folders, Flatpak access or timestamps is an issue under it.
+pub fn mpv_section(
+    target: CheckResult,
+    script: Option<CheckResult>,
+    others: Vec<CheckResult>,
+) -> Section {
+    let mut headline = target;
+    let mut issues = Vec::new();
+    if let Some(script) = script {
+        if headline.level == Level::Ok && script.level == Level::Ok {
+            headline.message = format!("{}, {}", headline.message, script.message);
+        } else {
+            issues.push(script);
+        }
+    }
+    issues.extend(others);
+    Section {
+        label: "mpv",
+        headline,
+        issues,
+    }
 }
 
 // --- 1a. mpv target ---
 
-/// Reports the mpv `mpv::resolve` picked and why. A custom target's program
+/// Reports the mpv `mpv::resolve` picked. A custom target's program
 /// must exist (`custom_resolves`). Other detected installs become one
 /// `→` line saying how to pin them.
 pub fn check_mpv_target(
@@ -169,11 +207,7 @@ pub fn check_mpv_target(
             .with_action("check [mpv] command in config.toml");
     }
 
-    let chosen_by = match target.chosen_by {
-        ChosenBy::Auto => "auto",
-        ChosenBy::Pinned => "pinned",
-    };
-    let result = CheckResult::ok("mpv", format!("{} ({chosen_by})", target.kind.label()));
+    let result = CheckResult::ok("mpv", target.kind.label());
 
     let others: Vec<Kind> = [
         (Kind::Native, installed.native),
@@ -229,7 +263,7 @@ pub fn check_entry_timestamps(mtimes: &[SystemTime], now: SystemTime) -> Option<
     Some(
         CheckResult::warn(
             "mpv timestamps",
-            format!("{future} {noun} dated in the future, which can reactivate dropped series"),
+            format!("{future} log {noun} dated in the future, which can reactivate dropped series"),
         )
         .with_action("check the system clock"),
     )
@@ -269,7 +303,7 @@ pub fn check_flatpak_access(
     if !flatpak_cli_present {
         return CheckResult::warn(
             "mpv permissions",
-            "could not verify (flatpak CLI not found)",
+            "folder access not verified (flatpak CLI not found)",
         );
     }
     let mut hidden = Vec::new();
@@ -278,17 +312,17 @@ pub fn check_flatpak_access(
             Some("read-only" | "read-write") => {}
             Some("hidden") => hidden.push(root.as_str()),
             _ => {
-                return CheckResult::warn("mpv permissions", "could not verify")
+                return CheckResult::warn("mpv permissions", "folder access not verified")
                     .with_action("flatpak info --file-access=<root> io.mpv.Mpv");
             }
         }
     }
     let Some(first) = hidden.first() else {
-        return CheckResult::ok("mpv permissions", "tracked directories accessible");
+        return CheckResult::ok("mpv permissions", "folders accessible");
     };
     CheckResult::warn(
         "mpv permissions",
-        format!("mpv can't see: {}", hidden.join(", ")),
+        format!("can't see: {}", hidden.join(", ")),
     )
     .with_action(format!(
         "flatpak override --user --filesystem={first}:ro io.mpv.Mpv"
@@ -307,16 +341,14 @@ pub struct ScriptCheckOutcome {
 /// blank file counts as not installed. Only a `custom` target may lack a
 /// script path (warned, not verified); native and Flatpak without one fail.
 pub fn check_tsuzuki_lua(target: &Target) -> ScriptCheckOutcome {
-    let label = target.kind.label();
     let Some(script_path) = &target.script_path else {
         let result = if target.kind == Kind::Custom {
-            CheckResult::warn("mpv script", format!("not verified ({label})"))
+            CheckResult::warn("mpv script", "script not verified")
                 .with_action("set [mpv] script_path in config.toml")
         } else {
-            CheckResult::fail("mpv script", format!("script directory unknown ({label})"))
-                .with_action(
-                    "set [mpv] install = \"custom\" with command and script_path in config.toml",
-                )
+            CheckResult::fail("mpv script", "script folder unknown").with_action(
+                "set [mpv] install = \"custom\" with command and script_path in config.toml",
+            )
         };
         return ScriptCheckOutcome {
             result,
@@ -326,16 +358,16 @@ pub fn check_tsuzuki_lua(target: &Target) -> ScriptCheckOutcome {
 
     match fs::read(script_path) {
         Ok(bytes) if bytes == BUNDLED_SCRIPT.as_bytes() => ScriptCheckOutcome {
-            result: CheckResult::ok("mpv script", format!("up to date ({label})")),
+            result: CheckResult::ok("mpv script", "script up to date"),
             needs_fix: None,
         },
         Ok(bytes) if !mpv::is_blank_script(&bytes) => ScriptCheckOutcome {
-            result: CheckResult::fail("mpv script", format!("out of date ({label})"))
+            result: CheckResult::fail("mpv script", "script out of date")
                 .with_action("tsuzuki doctor --fix"),
             needs_fix: Some(script_path.clone()),
         },
         _ => ScriptCheckOutcome {
-            result: CheckResult::fail("mpv script", format!("not installed ({label})"))
+            result: CheckResult::fail("mpv script", "script not installed")
                 .with_action("tsuzuki doctor --fix"),
             needs_fix: Some(script_path.clone()),
         },
@@ -371,11 +403,11 @@ pub fn check_mpv_log_dirs(dirs: &[PathBuf]) -> Vec<CheckResult> {
     dirs.iter()
         .map(|d| {
             if !d.exists() {
-                CheckResult::ok("mpv script", "activity log not created yet")
+                CheckResult::ok("mpv log", "log folder not created yet")
             } else {
                 match fs::read_dir(d) {
-                    Ok(_) => CheckResult::ok("mpv script", "activity log reachable"),
-                    Err(_) => CheckResult::fail("mpv script", "activity log unreadable")
+                    Ok(_) => CheckResult::ok("mpv log", "log folder readable"),
+                    Err(_) => CheckResult::fail("mpv log", "log folder unreadable")
                         .with_action(format!("check permissions on {}", d.display())),
                 }
             }
@@ -407,12 +439,11 @@ pub fn check_tracked_roots(config: &Config, home: Option<&Path>) -> Vec<RootChec
         .collect()
 }
 
-/// Folds root reachability into one "library" row, naming every unreachable
-/// root. No tracked roots is `Ok`.
+/// Folds root reachability into the Library headline, naming every
+/// unreachable root. No tracked roots is `Ok`.
 pub fn summarize_tracked_roots(checks: &[RootCheck]) -> CheckResult {
     if checks.is_empty() {
-        return CheckResult::ok("library", "no tracked roots yet")
-            .with_action("tsuzuki add <path>");
+        return CheckResult::ok("library", "no folders yet").with_action("tsuzuki add <path>");
     }
     let unreachable: Vec<&str> = checks
         .iter()
@@ -421,12 +452,12 @@ pub fn summarize_tracked_roots(checks: &[RootCheck]) -> CheckResult {
         .collect();
     if unreachable.is_empty() {
         let n = checks.len();
-        let noun = if n == 1 { "root" } else { "roots" };
-        CheckResult::ok("library", format!("{n} tracked {noun} reachable"))
+        let noun = if n == 1 { "folder" } else { "folders" };
+        CheckResult::ok("library", format!("{n} {noun}"))
     } else {
         CheckResult::fail(
             "library",
-            format!("not reachable: {}", unreachable.join(", ")),
+            format!("can't reach: {}", unreachable.join(", ")),
         )
     }
 }
@@ -478,30 +509,14 @@ pub fn find_orphans(
     orphans
 }
 
-/// Orphan names shown in the report before the rest collapse to "… and N more".
-pub const ORPHAN_LIST_CAP: usize = 3;
-
-/// One name per line, at most `cap` of them, then `… and N more`.
-pub fn name_lines(names: &[&str], cap: usize) -> Vec<String> {
-    let mut lines: Vec<String> = names.iter().take(cap).map(|n| n.to_string()).collect();
-    if names.len() > cap {
-        lines.push(format!("… and {} more", names.len() - cap));
-    }
-    lines
-}
-
 pub fn orphan_check_result(orphans: &[Orphan]) -> CheckResult {
-    if orphans.is_empty() {
-        return CheckResult::ok("stale records", "none found");
+    match orphans.len() {
+        0 => CheckResult::ok("stale records", "none found"),
+        1 => CheckResult::warn("stale records", "1 show no longer on disk")
+            .with_action(FORGET_ORPHANS_COMMAND),
+        n => CheckResult::warn("stale records", format!("{n} shows no longer on disk"))
+            .with_action(FORGET_ORPHANS_COMMAND),
     }
-
-    let names: Vec<&str> = orphans.iter().map(|o| o.name.as_str()).collect();
-    CheckResult::warn(
-        "stale records",
-        format!("{} (series folder moved or deleted)", orphans.len()),
-    )
-    .with_details(name_lines(&names, ORPHAN_LIST_CAP))
-    .with_action(FORGET_ORPHANS_COMMAND)
 }
 
 /// Removes every record in `orphans` from `state.series`. The caller prints
@@ -550,49 +565,41 @@ pub struct AniCliFacts<'a> {
     pub stale: &'a [Orphan],
 }
 
-/// The ani-cli rows: the program, its menu, the history, and anything that
-/// keeps watched shows from being tracked. Only runs while the source is on.
-pub fn check_ani_cli(facts: &AniCliFacts) -> Vec<CheckResult> {
-    let mut rows = Vec::new();
-
-    rows.push(if facts.command_resolves {
-        CheckResult::ok("ani-cli", format!("found ({})", facts.command))
-    } else {
-        CheckResult::fail("ani-cli", format!("`{}` not found", facts.command))
-            .with_action("install ani-cli, or set [ani_cli] command in config.toml")
-    });
-
-    rows.push(if facts.menu_resolves {
-        CheckResult::ok("ani-cli menu", format!("{} found", facts.menu))
-    } else {
-        CheckResult::fail("ani-cli menu", format!("`{}` not found", facts.menu))
-            .with_action("install it (ani-cli needs a menu program), or set ANI_CLI_MENU")
-    });
-
-    rows.push(match (facts.history_path, facts.history) {
-        (_, Some(history)) => CheckResult::ok(
-            "ani-cli history",
-            format!(
-                "{} {}",
-                history.entries.len(),
-                if history.entries.len() == 1 {
-                    "show"
-                } else {
-                    "shows"
-                }
-            ),
-        ),
+/// The ani-cli section: the history as headline, then the program, its menu,
+/// and anything that keeps watched shows from being tracked. Only runs while
+/// the source is on.
+pub fn check_ani_cli(facts: &AniCliFacts) -> Section {
+    let headline = match (facts.history_path, facts.history) {
+        (_, Some(history)) => {
+            let n = history.entries.len();
+            let noun = if n == 1 { "show" } else { "shows" };
+            CheckResult::ok("ani-cli history", format!("{n} {noun} in history"))
+        }
         (Some(path), None) => CheckResult::warn(
             "ani-cli history",
-            format!("not readable at {}", path.display()),
+            format!("history not readable at {}", path.display()),
         )
         .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
-        (None, None) => CheckResult::warn("ani-cli history", "location unknown")
+        (None, None) => CheckResult::warn("ani-cli history", "history location unknown")
             .with_action("set [ani_cli] history_path in config.toml"),
-    });
+    };
+
+    let mut issues = Vec::new();
+    if !facts.command_resolves {
+        issues.push(
+            CheckResult::fail("ani-cli", format!("`{}` not found", facts.command))
+                .with_action("install ani-cli, or set [ani_cli] command in config.toml"),
+        );
+    }
+    if !facts.menu_resolves {
+        issues.push(
+            CheckResult::fail("ani-cli menu", format!("menu `{}` not found", facts.menu))
+                .with_action("install it (ani-cli needs a menu program), or set ANI_CLI_MENU"),
+        );
+    }
 
     if let Some(player) = facts.player_env.filter(|p| !p.contains("mpv")) {
-        rows.push(
+        issues.push(
             CheckResult::warn(
                 "ani-cli player",
                 format!("ANI_CLI_PLAYER is {player}; only mpv is tracked"),
@@ -602,7 +609,7 @@ pub fn check_ani_cli(facts: &AniCliFacts) -> Vec<CheckResult> {
     }
 
     if facts.decimal_skipped > 0 {
-        rows.push(CheckResult::warn(
+        issues.push(CheckResult::warn(
             "ani-cli entries",
             format!(
                 "{} for fractional episodes aren't tracked",
@@ -610,30 +617,38 @@ pub fn check_ani_cli(facts: &AniCliFacts) -> Vec<CheckResult> {
             ),
         ));
     }
-    if !facts.ambiguous.is_empty() {
-        let names: Vec<&str> = facts.ambiguous.iter().map(String::as_str).collect();
-        rows.push(
-            CheckResult::warn(
-                "ani-cli titles",
-                format!("{} listed twice in ani-cli's history", names.len()),
-            )
-            .with_details(name_lines(&names, ORPHAN_LIST_CAP)),
-        );
+    match facts.ambiguous.len() {
+        0 => {}
+        1 => issues.push(CheckResult::warn(
+            "ani-cli titles",
+            "1 show listed twice in history, not tracked",
+        )),
+        n => issues.push(CheckResult::warn(
+            "ani-cli titles",
+            format!("{n} shows listed twice in history, not tracked"),
+        )),
     }
 
-    if !facts.stale.is_empty() {
-        let names: Vec<&str> = facts.stale.iter().map(|o| o.name.as_str()).collect();
-        rows.push(
+    match facts.stale.len() {
+        0 => {}
+        1 => issues.push(
+            CheckResult::warn("ani-cli stale records", "1 show no longer in history")
+                .with_action(FORGET_ORPHANS_COMMAND),
+        ),
+        n => issues.push(
             CheckResult::warn(
                 "ani-cli stale records",
-                format!("{} (no longer in ani-cli's history)", names.len()),
+                format!("{n} shows no longer in history"),
             )
-            .with_details(name_lines(&names, ORPHAN_LIST_CAP))
             .with_action(FORGET_ORPHANS_COMMAND),
-        );
+        ),
     }
 
-    rows
+    Section {
+        label: "ani-cli",
+        headline,
+        issues,
+    }
 }
 
 // --- 1i. MAL auth status ---
@@ -665,59 +680,173 @@ pub fn check_mal_auth(status: &crate::mal::TokenStatus) -> CheckResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mpv::ChosenBy;
     use crate::state::{SeriesRecord, Status};
     use std::fs as std_fs;
     use std::time::Duration;
     use tempfile::tempdir;
 
-    // --- CheckResult::render, combine ---
+    // --- Section rendering ---
 
-    #[test]
-    fn render_uses_symbols_and_indents_the_action_line() {
-        let ok = CheckResult::ok("mpv", "native installation found");
-        assert_eq!(ok.render(), "✓ mpv — native installation found");
-
-        let warn = CheckResult::warn(
-            "mpv permissions",
-            "tracked directories may not be accessible",
-        )
-        .with_action("flatpak override --user --filesystem=/mnt/a:ro io.mpv.Mpv");
-        assert_eq!(
-            warn.render(),
-            "⚠ mpv permissions — tracked directories may not be accessible\n  → flatpak override --user --filesystem=/mnt/a:ro io.mpv.Mpv"
-        );
-
-        let fail = CheckResult::fail("mpv", "not found");
-        assert_eq!(fail.render(), "✗ mpv — not found");
+    fn section(label: &'static str, headline: CheckResult, issues: Vec<CheckResult>) -> Section {
+        Section {
+            label,
+            headline,
+            issues,
+        }
     }
 
     #[test]
-    fn combine_is_ok_only_when_every_result_is_ok() {
-        let all_ok = [CheckResult::ok("x", "a"), CheckResult::ok("x", "b")];
-        let r = combine("group", "all good", &all_ok);
-        assert_eq!(r.level, Level::Ok);
-        assert_eq!(r.message, "all good");
-    }
-
-    #[test]
-    fn combine_fail_wins_over_warn_and_ok() {
-        let mixed = [
-            CheckResult::ok("x", "fine"),
-            CheckResult::warn("x", "hmm"),
-            CheckResult::fail("x", "broken").with_action("fix it"),
+    fn render_sections_all_ok_is_one_aligned_line_per_section() {
+        let sections = [
+            section(
+                "mpv",
+                CheckResult::ok("mpv", "Flatpak, script up to date"),
+                vec![CheckResult::ok("mpv log", "log folder readable")],
+            ),
+            section("Library", CheckResult::ok("library", "3 folders"), vec![]),
+            section(
+                "MyAnimeList",
+                CheckResult::ok("MyAnimeList", "signed in"),
+                vec![],
+            ),
         ];
-        let r = combine("group", "all good", &mixed);
-        assert_eq!(r.level, Level::Fail);
-        assert_eq!(r.message, "broken");
-        assert_eq!(r.action.as_deref(), Some("fix it"));
+        assert_eq!(
+            render_sections(&sections),
+            "mpv          ✓ Flatpak, script up to date\n\
+             Library      ✓ 3 folders\n\
+             MyAnimeList  ✓ signed in"
+        );
     }
 
     #[test]
-    fn combine_warn_wins_over_ok_when_no_fail_present() {
-        let mixed = [CheckResult::ok("x", "fine"), CheckResult::warn("x", "hmm")];
-        let r = combine("group", "all good", &mixed);
-        assert_eq!(r.level, Level::Warn);
-        assert_eq!(r.message, "hmm");
+    fn render_sections_lists_only_non_ok_issues_under_the_headline_with_actions() {
+        let sections = [section(
+            "mpv",
+            CheckResult::ok("mpv", "Flatpak"),
+            vec![
+                CheckResult::fail("mpv script", "script out of date")
+                    .with_action("tsuzuki doctor --fix"),
+                CheckResult::ok("mpv log", "log folder readable"),
+                CheckResult::warn("mpv permissions", "can't see: /mnt/a"),
+            ],
+        )];
+        assert_eq!(
+            render_sections(&sections),
+            "mpv  ✓ Flatpak\n\
+             \x20    ✗ script out of date\n\
+             \x20      → tsuzuki doctor --fix\n\
+             \x20    ⚠ can't see: /mnt/a"
+        );
+    }
+
+    #[test]
+    fn render_sections_shows_a_headline_action_and_a_failing_headline() {
+        let sections = [
+            section(
+                "Library",
+                CheckResult::fail("library", "can't reach: ~/Anime"),
+                vec![],
+            ),
+            section(
+                "ani-cli",
+                CheckResult::ok("MyAnimeList", "not set up (optional)")
+                    .with_action("tsuzuki sync login"),
+                vec![],
+            ),
+        ];
+        assert_eq!(
+            render_sections(&sections),
+            "Library  ✗ can't reach: ~/Anime\n\
+             ani-cli  ✓ not set up (optional)\n\
+             \x20          → tsuzuki sync login"
+        );
+    }
+
+    #[test]
+    fn render_sections_with_no_sections_is_empty() {
+        assert_eq!(render_sections(&[]), "");
+    }
+
+    #[test]
+    fn summary_line_counts_shown_fails_and_warns_at_each_boundary() {
+        let ok = || CheckResult::ok("x", "fine");
+        let warn = || CheckResult::warn("x", "hmm");
+        let fail = || CheckResult::fail("x", "broken");
+        let cases = [
+            (vec![], "Everything works."),
+            (vec![ok()], "Everything works."),
+            (vec![warn()], "Everything works · 1 to review."),
+            (vec![warn(), warn()], "Everything works · 2 to review."),
+            (vec![fail()], "1 problem needs fixing."),
+            (vec![fail(), fail()], "2 problems need fixing."),
+            (
+                vec![fail(), warn(), ok()],
+                "1 problem needs fixing · 1 to review.",
+            ),
+        ];
+        for (issues, expected) in cases {
+            let sections = [section("mpv", ok(), issues.clone())];
+            assert_eq!(summary_line(&sections), expected, "{issues:?}");
+        }
+        // The headline counts too, across sections.
+        assert_eq!(
+            summary_line(&[
+                section("mpv", fail(), vec![]),
+                section("Library", warn(), vec![warn()]),
+            ]),
+            "1 problem needs fixing · 2 to review."
+        );
+    }
+
+    #[test]
+    fn mpv_section_folds_a_current_script_into_an_ok_target_headline() {
+        assert_eq!(
+            mpv_section(
+                CheckResult::ok("mpv", "Flatpak"),
+                Some(CheckResult::ok("mpv script", "script up to date")),
+                vec![CheckResult::ok("mpv log", "log folder readable")],
+            ),
+            section(
+                "mpv",
+                CheckResult::ok("mpv", "Flatpak, script up to date"),
+                vec![CheckResult::ok("mpv log", "log folder readable")],
+            )
+        );
+    }
+
+    #[test]
+    fn mpv_section_keeps_a_script_problem_as_an_issue_before_the_others() {
+        let script = CheckResult::fail("mpv script", "script out of date")
+            .with_action("tsuzuki doctor --fix");
+        let other = CheckResult::warn("mpv permissions", "can't see: /mnt/a");
+        assert_eq!(
+            mpv_section(
+                CheckResult::ok("mpv", "native"),
+                Some(script.clone()),
+                vec![other.clone()],
+            ),
+            section("mpv", CheckResult::ok("mpv", "native"), vec![script, other])
+        );
+    }
+
+    #[test]
+    fn mpv_section_does_not_fold_an_ok_script_into_a_failing_target() {
+        let target = CheckResult::fail("mpv", "custom command not found");
+        let script = CheckResult::ok("mpv script", "script up to date");
+        assert_eq!(
+            mpv_section(target.clone(), Some(script.clone()), vec![]),
+            section("mpv", target, vec![script])
+        );
+    }
+
+    #[test]
+    fn mpv_section_without_a_target_has_no_script_row() {
+        let target = CheckResult::fail("mpv", "not found");
+        assert_eq!(
+            mpv_section(target.clone(), None, vec![]),
+            section("mpv", target, vec![])
+        );
     }
 
     // --- 1a: mpv target ---
@@ -754,7 +883,7 @@ mod tests {
         let t = Ok(target(Kind::Native, ChosenBy::Auto, None));
         assert_eq!(
             check_mpv_target(&t, NATIVE, false),
-            CheckResult::ok("mpv", "native (auto)")
+            CheckResult::ok("mpv", "native")
         );
     }
 
@@ -763,7 +892,7 @@ mod tests {
         let t = Ok(target(Kind::Native, ChosenBy::Auto, None));
         assert_eq!(
             check_mpv_target(&t, BOTH, false),
-            CheckResult::ok("mpv", "native (auto)")
+            CheckResult::ok("mpv", "native")
                 .with_action("also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"")
         );
     }
@@ -773,12 +902,12 @@ mod tests {
         let t = Ok(target(Kind::Flatpak, ChosenBy::Pinned, None));
         assert_eq!(
             check_mpv_target(&t, BOTH, false),
-            CheckResult::ok("mpv", "Flatpak (pinned)")
+            CheckResult::ok("mpv", "Flatpak")
                 .with_action("also found: native mpv; to use it, set [mpv] install = \"native\"")
         );
         assert_eq!(
             check_mpv_target(&t, FLATPAK, false),
-            CheckResult::ok("mpv", "Flatpak (pinned)")
+            CheckResult::ok("mpv", "Flatpak")
         );
     }
 
@@ -787,13 +916,13 @@ mod tests {
         let t = Ok(target(Kind::Custom, ChosenBy::Pinned, None));
         assert_eq!(
             check_mpv_target(&t, BOTH, true),
-            CheckResult::ok("mpv", "custom (pinned)").with_action(
+            CheckResult::ok("mpv", "custom").with_action(
                 "also found: native and Flatpak mpv; to use one, set [mpv] install = \"native\" or \"flatpak\""
             )
         );
         assert_eq!(
             check_mpv_target(&t, NONE, true),
-            CheckResult::ok("mpv", "custom (pinned)")
+            CheckResult::ok("mpv", "custom")
         );
     }
 
@@ -902,19 +1031,13 @@ mod tests {
                 probe("/mnt/b", Some("read-write\n")),
             ],
         );
-        assert_eq!(
-            r,
-            CheckResult::ok("mpv permissions", "tracked directories accessible")
-        );
+        assert_eq!(r, CheckResult::ok("mpv permissions", "folders accessible"));
     }
 
     #[test]
     fn flatpak_access_ok_with_no_roots() {
         let r = check_flatpak_access(true, &[]);
-        assert_eq!(
-            r,
-            CheckResult::ok("mpv permissions", "tracked directories accessible")
-        );
+        assert_eq!(r, CheckResult::ok("mpv permissions", "folders accessible"));
     }
 
     #[test]
@@ -929,7 +1052,7 @@ mod tests {
         );
         assert_eq!(
             r,
-            CheckResult::warn("mpv permissions", "mpv can't see: /mnt/b, /mnt/c")
+            CheckResult::warn("mpv permissions", "can't see: /mnt/b, /mnt/c")
                 .with_action("flatpak override --user --filesystem=/mnt/b:ro io.mpv.Mpv")
         );
     }
@@ -943,7 +1066,7 @@ mod tests {
             );
             assert_eq!(
                 r,
-                CheckResult::warn("mpv permissions", "could not verify")
+                CheckResult::warn("mpv permissions", "folder access not verified")
                     .with_action("flatpak info --file-access=<root> io.mpv.Mpv"),
                 "answer {answer:?}"
             );
@@ -957,7 +1080,7 @@ mod tests {
             r,
             CheckResult::warn(
                 "mpv permissions",
-                "could not verify (flatpak CLI not found)"
+                "folder access not verified (flatpak CLI not found)"
             )
         );
     }
@@ -972,7 +1095,7 @@ mod tests {
             check_tsuzuki_lua(&target(Kind::Native, ChosenBy::Auto, Some(script.clone())));
         assert_eq!(
             outcome.result,
-            CheckResult::fail("mpv script", "not installed (native)")
+            CheckResult::fail("mpv script", "script not installed")
                 .with_action("tsuzuki doctor --fix")
         );
         assert_eq!(outcome.needs_fix, Some(script));
@@ -987,7 +1110,7 @@ mod tests {
         let outcome = check_tsuzuki_lua(&target(Kind::Flatpak, ChosenBy::Auto, Some(script)));
         assert_eq!(
             outcome.result,
-            CheckResult::ok("mpv script", "up to date (Flatpak)")
+            CheckResult::ok("mpv script", "script up to date")
         );
         assert_eq!(outcome.needs_fix, None);
     }
@@ -1005,7 +1128,7 @@ mod tests {
         ));
         assert_eq!(
             outcome.result,
-            CheckResult::fail("mpv script", "out of date (custom)")
+            CheckResult::fail("mpv script", "script out of date")
                 .with_action("tsuzuki doctor --fix")
         );
         assert_eq!(outcome.needs_fix, Some(script));
@@ -1016,7 +1139,7 @@ mod tests {
         let outcome = check_tsuzuki_lua(&target(Kind::Custom, ChosenBy::Pinned, None));
         assert_eq!(
             outcome.result,
-            CheckResult::warn("mpv script", "not verified (custom)")
+            CheckResult::warn("mpv script", "script not verified")
                 .with_action("set [mpv] script_path in config.toml")
         );
         assert_eq!(outcome.needs_fix, None);
@@ -1024,14 +1147,14 @@ mod tests {
 
     #[test]
     fn tsuzuki_lua_native_or_flatpak_with_unknown_path_fails_and_needs_no_fix() {
-        for (kind, label) in [(Kind::Native, "native"), (Kind::Flatpak, "Flatpak")] {
+        for kind in [Kind::Native, Kind::Flatpak] {
             let outcome = check_tsuzuki_lua(&target(kind, ChosenBy::Auto, None));
             assert_eq!(
                 outcome.result,
-                CheckResult::fail("mpv script", format!("script directory unknown ({label})"))
-                    .with_action(
-                        "set [mpv] install = \"custom\" with command and script_path in config.toml"
-                    )
+                CheckResult::fail("mpv script", "script folder unknown").with_action(
+                    "set [mpv] install = \"custom\" with command and script_path in config.toml"
+                ),
+                "{kind:?}"
             );
             assert_eq!(outcome.needs_fix, None);
         }
@@ -1049,7 +1172,7 @@ mod tests {
 
             assert_eq!(
                 outcome.result,
-                CheckResult::fail("mpv script", "not installed (native)")
+                CheckResult::fail("mpv script", "script not installed")
                     .with_action("tsuzuki doctor --fix"),
                 "{contents:?}"
             );
@@ -1073,7 +1196,7 @@ mod tests {
         let outcome = check_tsuzuki_lua(&target(Kind::Native, ChosenBy::Auto, Some(script)));
         assert_eq!(
             outcome.result,
-            CheckResult::ok("mpv script", "up to date (native)")
+            CheckResult::ok("mpv script", "script up to date")
         );
     }
 
@@ -1203,9 +1326,26 @@ mod tests {
 
     #[test]
     fn summarize_tracked_roots_with_none_configured_is_ok_not_absent() {
-        let r = summarize_tracked_roots(&[]);
-        assert_eq!(r.level, Level::Ok);
-        assert_eq!(r.action, Some("tsuzuki add <path>".to_string()));
+        assert_eq!(
+            summarize_tracked_roots(&[]),
+            CheckResult::ok("library", "no folders yet").with_action("tsuzuki add <path>")
+        );
+    }
+
+    #[test]
+    fn summarize_tracked_roots_counts_reachable_folders_singular_and_plural() {
+        let root = |r: &str| RootCheck {
+            root: r.to_string(),
+            valid: true,
+        };
+        assert_eq!(
+            summarize_tracked_roots(&[root("~/Anime")]),
+            CheckResult::ok("library", "1 folder")
+        );
+        assert_eq!(
+            summarize_tracked_roots(&[root("~/Anime"), root("~/Anime/Rewatch")]),
+            CheckResult::ok("library", "2 folders")
+        );
     }
 
     #[test]
@@ -1220,10 +1360,10 @@ mod tests {
                 valid: false,
             },
         ];
-        let r = summarize_tracked_roots(&checks);
-        assert_eq!(r.level, Level::Fail);
-        assert!(r.message.contains("~/Anime"));
-        assert!(r.message.contains("~/Manga"));
+        assert_eq!(
+            summarize_tracked_roots(&checks),
+            CheckResult::fail("library", "can't reach: ~/Anime, ~/Manga")
+        );
     }
 
     // --- 1h: orphaned records ---
@@ -1319,72 +1459,29 @@ mod tests {
     }
 
     #[test]
-    fn orphan_check_result_lists_every_orphan_and_the_exact_forget_command() {
-        let orphans = vec![
-            Orphan {
-                root: "~/Anime".to_string(),
-                name: "Monster".to_string(),
-            },
-            Orphan {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-            },
-        ];
-        let r = orphan_check_result(&orphans);
+    fn orphan_check_result_counts_orphans_with_the_exact_forget_command() {
+        let orphan = |name: &str| Orphan {
+            root: "~/Anime".to_string(),
+            name: name.to_string(),
+        };
         assert_eq!(
-            r.render(),
-            "⚠ stale records — 2 (series folder moved or deleted)\n    Monster\n    One Piece\n  → tsuzuki doctor --fix --forget-orphans"
+            orphan_check_result(&[orphan("Monster")]),
+            CheckResult::warn("stale records", "1 show no longer on disk")
+                .with_action("tsuzuki doctor --fix --forget-orphans")
         );
-    }
-
-    #[test]
-    fn orphan_check_result_collapses_names_past_the_cap() {
-        let orphans: Vec<Orphan> = ["A", "B", "C", "D", "E"]
-            .iter()
-            .map(|n| Orphan {
-                root: "~/Anime".to_string(),
-                name: n.to_string(),
-            })
-            .collect();
         assert_eq!(
-            orphan_check_result(&orphans).render(),
-            "⚠ stale records — 5 (series folder moved or deleted)\n    A\n    B\n    C\n    … and 2 more\n  → tsuzuki doctor --fix --forget-orphans"
+            orphan_check_result(&[orphan("Monster"), orphan("One Piece")]),
+            CheckResult::warn("stale records", "2 shows no longer on disk")
+                .with_action("tsuzuki doctor --fix --forget-orphans")
         );
-    }
-
-    #[test]
-    fn name_lines_caps_at_the_boundary() {
-        assert_eq!(name_lines(&[], 3), Vec::<String>::new());
-        assert_eq!(name_lines(&["a", "b", "c"], 3), vec!["a", "b", "c"]);
-        assert_eq!(
-            name_lines(&["a", "b", "c", "d"], 3),
-            vec!["a", "b", "c", "… and 1 more"]
-        );
-        assert_eq!(name_lines(&["a", "b"], 0), vec!["… and 2 more"]);
-    }
-
-    #[test]
-    fn render_prints_details_between_message_and_action() {
-        let r = CheckResult::warn("x", "m")
-            .with_details(vec!["one".to_string(), "two".to_string()])
-            .with_action("do it");
-        assert_eq!(r.render(), "⚠ x — m\n    one\n    two\n  → do it");
-    }
-
-    #[test]
-    fn combine_keeps_the_worst_results_details() {
-        let r = combine(
-            "g",
-            "ok",
-            &[CheckResult::warn("x", "m").with_details(vec!["d".to_string()])],
-        );
-        assert_eq!(r.details, vec!["d".to_string()]);
     }
 
     #[test]
     fn orphan_check_result_with_no_orphans_is_ok() {
-        let r = orphan_check_result(&[]);
-        assert_eq!(r.level, Level::Ok);
+        assert_eq!(
+            orphan_check_result(&[]),
+            CheckResult::ok("stale records", "none found")
+        );
     }
 
     #[test]
@@ -1522,7 +1619,7 @@ mod tests {
             Some(
                 CheckResult::warn(
                     "mpv timestamps",
-                    "1 entry dated in the future, which can reactivate dropped series"
+                    "1 log entry dated in the future, which can reactivate dropped series"
                 )
                 .with_action("check the system clock")
             )
@@ -1543,7 +1640,7 @@ mod tests {
             Some(
                 CheckResult::warn(
                     "mpv timestamps",
-                    "2 entries dated in the future, which can reactivate dropped series"
+                    "2 log entries dated in the future, which can reactivate dropped series"
                 )
                 .with_action("check the system clock")
             )
@@ -1591,50 +1688,53 @@ mod tests {
         }
     }
 
-    fn rendered(rows: &[CheckResult]) -> Vec<String> {
-        rows.iter().map(CheckResult::render).collect()
+    fn ani_section(headline: CheckResult, issues: Vec<CheckResult>) -> Section {
+        Section {
+            label: "ani-cli",
+            headline,
+            issues,
+        }
     }
 
     #[test]
-    fn ani_cli_checks_for_a_healthy_setup_are_three_ok_rows() {
-        let history = hist(&["Blue Lock", "Yasuke"]);
+    fn ani_cli_checks_for_a_healthy_setup_are_one_headline_with_the_show_count() {
+        let two = hist(&["Blue Lock", "Yasuke"]);
+        let one = hist(&["Blue Lock"]);
+        let none = hist(&[]);
 
-        assert_eq!(
-            rendered(&check_ani_cli(&healthy(&history, Path::new("/h/ani-hsts")))),
-            vec![
-                "✓ ani-cli — found (ani-cli)",
-                "✓ ani-cli menu — fzf found",
-                "✓ ani-cli history — 2 shows",
-            ]
-        );
-        assert_eq!(
-            rendered(&check_ani_cli(&healthy(
-                &hist(&["Blue Lock"]),
-                Path::new("/h")
-            )))
-            .last()
-            .unwrap(),
-            "✓ ani-cli history — 1 show"
-        );
+        for (history, expected) in [
+            (&two, "2 shows in history"),
+            (&one, "1 show in history"),
+            (&none, "0 shows in history"),
+        ] {
+            assert_eq!(
+                check_ani_cli(&healthy(history, Path::new("/h/ani-hsts"))),
+                ani_section(CheckResult::ok("ani-cli history", expected), vec![])
+            );
+        }
     }
 
     #[test]
     fn ani_cli_checks_fail_for_a_missing_program_or_menu_with_the_fix() {
-        let history = hist(&[]);
+        let history = hist(&["Blue Lock"]);
         let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
         facts.command_resolves = false;
         facts.menu_resolves = false;
         facts.menu = "rofi";
 
         assert_eq!(
-            rendered(&check_ani_cli(&facts))[..2],
-            [
-                "✗ ani-cli — `ani-cli` not found\n  → install ani-cli, or set [ani_cli] command in config.toml",
-                "✗ ani-cli menu — `rofi` not found\n  → install it (ani-cli needs a menu program), or set ANI_CLI_MENU",
-            ]
+            check_ani_cli(&facts),
+            ani_section(
+                CheckResult::ok("ani-cli history", "1 show in history"),
+                vec![
+                    CheckResult::fail("ani-cli", "`ani-cli` not found")
+                        .with_action("install ani-cli, or set [ani_cli] command in config.toml"),
+                    CheckResult::fail("ani-cli menu", "menu `rofi` not found").with_action(
+                        "install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
+                    ),
+                ]
+            )
         );
-        assert_eq!(check_ani_cli(&facts)[0].level, Level::Fail);
-        assert_eq!(check_ani_cli(&facts)[1].level, Level::Fail);
     }
 
     #[test]
@@ -1642,19 +1742,24 @@ mod tests {
         let history = hist(&[]);
         let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
         facts.history = None;
-        let unreadable = check_ani_cli(&facts);
-        facts.history_path = None;
-        let unknown = check_ani_cli(&facts);
+        assert_eq!(
+            check_ani_cli(&facts),
+            ani_section(
+                CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
+                    .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
+                vec![]
+            )
+        );
 
+        facts.history_path = None;
         assert_eq!(
-            rendered(&unreadable)[2],
-            "⚠ ani-cli history — not readable at /h/ani-hsts\n  → watch something with ani-cli, or set [ani_cli] history_path"
+            check_ani_cli(&facts),
+            ani_section(
+                CheckResult::warn("ani-cli history", "history location unknown")
+                    .with_action("set [ani_cli] history_path in config.toml"),
+                vec![]
+            )
         );
-        assert_eq!(
-            rendered(&unknown)[2],
-            "⚠ ani-cli history — location unknown\n  → set [ani_cli] history_path in config.toml"
-        );
-        assert_eq!(unreadable[2].level, Level::Warn);
     }
 
     #[test]
@@ -1669,37 +1774,67 @@ mod tests {
             let mut facts = healthy(&history, Path::new("/h"));
             facts.player_env = player;
 
-            let rows = check_ani_cli(&facts);
-
-            assert_eq!(rows.len(), if warns { 4 } else { 3 }, "{player:?}");
-            if warns {
-                assert_eq!(
-                    rows[3].render(),
-                    "⚠ ani-cli player — ANI_CLI_PLAYER is vlc; only mpv is tracked\n  → unset ANI_CLI_PLAYER, or use mpv, to have your watching recorded"
-                );
-            }
+            let expected = if warns {
+                vec![
+                    CheckResult::warn(
+                        "ani-cli player",
+                        "ANI_CLI_PLAYER is vlc; only mpv is tracked",
+                    )
+                    .with_action(
+                        "unset ANI_CLI_PLAYER, or use mpv, to have your watching recorded",
+                    ),
+                ]
+            } else {
+                vec![]
+            };
+            assert_eq!(check_ani_cli(&facts).issues, expected, "{player:?}");
         }
     }
 
     #[test]
-    fn ani_cli_checks_report_skipped_entries_ambiguous_titles_and_stale_records() {
+    fn ani_cli_checks_count_skipped_entries_ambiguous_titles_and_stale_records() {
         let history = hist(&["Blue Lock"]);
-        let ambiguous = vec!["Twin".to_string()];
-        let stale = vec![Orphan {
+        let gone = |name: &str| Orphan {
             root: ani_cli::ROOT.to_string(),
-            name: "Gone Show".to_string(),
-        }];
+            name: name.to_string(),
+        };
+
+        let one_ambiguous = vec!["Twin".to_string()];
+        let one_stale = vec![gone("Gone Show")];
         let mut facts = healthy(&history, Path::new("/h"));
         facts.decimal_skipped = 2;
-        facts.ambiguous = &ambiguous;
-        facts.stale = &stale;
-
+        facts.ambiguous = &one_ambiguous;
+        facts.stale = &one_stale;
         assert_eq!(
-            rendered(&check_ani_cli(&facts))[3..],
-            [
-                "⚠ ani-cli entries — 2 for fractional episodes aren't tracked",
-                "⚠ ani-cli titles — 1 listed twice in ani-cli's history\n    Twin",
-                "⚠ ani-cli stale records — 1 (no longer in ani-cli's history)\n    Gone Show\n  → tsuzuki doctor --fix --forget-orphans",
+            check_ani_cli(&facts).issues,
+            vec![
+                CheckResult::warn(
+                    "ani-cli entries",
+                    "2 for fractional episodes aren't tracked"
+                ),
+                CheckResult::warn(
+                    "ani-cli titles",
+                    "1 show listed twice in history, not tracked"
+                ),
+                CheckResult::warn("ani-cli stale records", "1 show no longer in history")
+                    .with_action("tsuzuki doctor --fix --forget-orphans"),
+            ]
+        );
+
+        let two_ambiguous = vec!["Twin".to_string(), "Other Twin".to_string()];
+        let two_stale = vec![gone("Gone Show"), gone("Also Gone")];
+        facts.decimal_skipped = 0;
+        facts.ambiguous = &two_ambiguous;
+        facts.stale = &two_stale;
+        assert_eq!(
+            check_ani_cli(&facts).issues,
+            vec![
+                CheckResult::warn(
+                    "ani-cli titles",
+                    "2 shows listed twice in history, not tracked"
+                ),
+                CheckResult::warn("ani-cli stale records", "2 shows no longer in history")
+                    .with_action("tsuzuki doctor --fix --forget-orphans"),
             ]
         );
     }

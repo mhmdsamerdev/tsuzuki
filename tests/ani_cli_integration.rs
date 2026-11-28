@@ -830,8 +830,26 @@ mod doctor {
             .collect()
     }
 
+    /// One report section: its labelled line and the indented lines under it.
+    fn section(output: &Output, label: &str) -> String {
+        let stdout = stdout_of(output);
+        let mut lines = Vec::new();
+        for line in stdout.lines() {
+            if lines.is_empty() {
+                if line.starts_with(&format!("{label} ")) {
+                    lines.push(line);
+                }
+            } else if line.starts_with(' ') {
+                lines.push(line);
+            } else {
+                break;
+            }
+        }
+        lines.join("\n")
+    }
+
     #[test]
-    fn doctor_reports_the_ani_cli_rows_only_once_the_source_is_added() {
+    fn doctor_reports_the_ani_cli_section_only_once_the_source_is_added() {
         let home_dir = tempfile::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &["ani-cli", "fzf"]);
@@ -843,14 +861,9 @@ mod doctor {
         );
 
         assert!(run(home, &["add", "ani-cli"]).status.success());
-        let output = doctor(home, &bin, &[]);
         assert_eq!(
-            lines_with(&output, "ani-cli"),
-            vec![
-                "✓ ani-cli — found (ani-cli)",
-                "✓ ani-cli menu — fzf found",
-                "✓ ani-cli history — 1 show",
-            ]
+            section(&doctor(home, &bin, &[]), "ani-cli"),
+            "ani-cli      ✓ 1 show in history"
         );
     }
 
@@ -865,13 +878,13 @@ mod doctor {
         let output = doctor(home, &bin, &[]);
 
         assert!(!output.status.success());
-        let rows = lines_with(&output, "✗ ani-cli");
         assert_eq!(
-            rows,
-            vec![
-                "✗ ani-cli — `ani-cli` not found",
-                "✗ ani-cli menu — `fzf` not found"
-            ]
+            section(&output, "ani-cli"),
+            "ani-cli      ✓ 1 show in history\n\
+             \x20            ✗ `ani-cli` not found\n\
+             \x20              → install ani-cli, or set [ani_cli] command in config.toml\n\
+             \x20            ✗ menu `fzf` not found\n\
+             \x20              → install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
         );
     }
 
@@ -892,15 +905,20 @@ mod doctor {
 
         let report = doctor(home, &bin, &[]);
         assert_eq!(
-            lines_with(&report, "ani-cli stale records"),
-            vec!["⚠ ani-cli stale records — 1 (no longer in ani-cli's history)"]
+            section(&report, "ani-cli"),
+            "ani-cli      ✓ 1 show in history\n\
+             \x20            ⚠ 1 show no longer in history\n\
+             \x20              → tsuzuki doctor --fix --forget-orphans"
         );
-        assert!(stdout_of(&report).contains("    Blue Lock"));
+        assert!(!stdout_of(&report).contains("Blue Lock"), "count only");
 
         let fixed = doctor(home, &bin, &["--fix", "--forget-orphans"]);
         assert!(stdout_of(&fixed).contains("✓ removed 1 stale record\n    Blue Lock\n"));
-        // A run that removes records reports that, not a "stale records" row.
-        assert_eq!(lines_with(&fixed, "stale records"), Vec::<String>::new());
+        // A run that removes records reports that, not a stale row.
+        assert_eq!(
+            section(&fixed, "ani-cli"),
+            "ani-cli      ✓ 1 show in history"
+        );
         let state = state_text(home);
         assert!(!state.contains("Blue Lock"), "{state}");
         assert!(state.contains("Yasuke"), "{state}");
@@ -920,16 +938,14 @@ mod doctor {
         let output = doctor(home, &bin, &[]);
 
         assert_eq!(
-            lines_with(&output, "stale records").len(),
-            1,
-            "only the folder row"
+            section(&output, "ani-cli"),
+            format!(
+                "ani-cli      ⚠ history not readable at {}\n\
+                 \x20              → watch something with ani-cli, or set [ani_cli] history_path",
+                home.join(".local/state/ani-cli/ani-hsts").display()
+            )
         );
-        assert!(lines_with(&output, "stale records")[0].starts_with("✓ stale records"));
-        assert_eq!(lines_with(&output, "ani-cli history").len(), 1);
-        assert!(
-            lines_with(&output, "ani-cli history")[0]
-                .starts_with("⚠ ani-cli history — not readable at")
-        );
+        assert_eq!(lines_with(&output, "no longer"), Vec::<String>::new());
     }
 
     #[test]
@@ -941,12 +957,14 @@ mod doctor {
         write_history(home, "9\tblue-lock-964\tBlue Lock\n");
 
         assert_eq!(
-            lines_with(&doctor_with_menu(home, &bin, "rofi"), "ani-cli menu"),
-            vec!["✓ ani-cli menu — rofi found"]
+            section(&doctor_with_menu(home, &bin, "rofi"), "ani-cli"),
+            "ani-cli      ✓ 1 show in history"
         );
         assert_eq!(
-            lines_with(&doctor_with_menu(home, &bin, ""), "ani-cli menu"),
-            vec!["✗ ani-cli menu — `fzf` not found"]
+            section(&doctor_with_menu(home, &bin, ""), "ani-cli"),
+            "ani-cli      ✓ 1 show in history\n\
+             \x20            ✗ menu `fzf` not found\n\
+             \x20              → install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
         );
     }
 }

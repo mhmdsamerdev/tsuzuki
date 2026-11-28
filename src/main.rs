@@ -1650,7 +1650,7 @@ fn sync_link_command(
 }
 
 /// `tsuzuki doctor [--fix] [--forget-orphans]`: reconciles first, then
-/// prints one line per conceptual check to stdout. mpv checks and `--fix`
+/// prints one section per part (mpv, Library, ani-cli, MyAnimeList) to stdout. mpv checks and `--fix`
 /// cover only the target `mpv::resolve` picks; a check with nothing to check
 /// against is omitted. Exits non-zero only if a check still FAILs after any
 /// fixes, never on WARN alone.
@@ -1671,8 +1671,6 @@ fn doctor_command(
         Err(code) => return code,
     };
 
-    let mut results = Vec::new();
-
     let installed = mpv::detect(home);
     let target = mpv::resolve(
         &config.mpv,
@@ -1683,11 +1681,9 @@ fn doctor_command(
     let custom_resolves = target
         .as_ref()
         .is_ok_and(|t| doctor::custom_command_resolves(&t.program));
-    results.push(doctor::check_mpv_target(
-        &target,
-        installed,
-        custom_resolves,
-    ));
+    let target_row = doctor::check_mpv_target(&target, installed, custom_resolves);
+    let mut script_row = None;
+    let mut mpv_issues = Vec::new();
 
     let scan = script_log::scan_script_log_full(
         &script_log::mpv_log_dirs(home),
@@ -1695,7 +1691,7 @@ fn doctor_command(
         home,
     );
     let entry_mtimes: Vec<std::time::SystemTime> = scan.files.values().map(|e| e.mtime).collect();
-    results.extend(doctor::check_entry_timestamps(
+    mpv_issues.extend(doctor::check_entry_timestamps(
         &entry_mtimes,
         std::time::SystemTime::now(),
     ));
@@ -1739,7 +1735,7 @@ fn doctor_command(
             } else {
                 Vec::new()
             };
-            results.push(doctor::check_flatpak_access(flatpak_cli_present, &probes));
+            mpv_issues.push(doctor::check_flatpak_access(flatpak_cli_present, &probes));
         }
 
         let mut outcome = doctor::check_tsuzuki_lua(target);
@@ -1755,13 +1751,12 @@ fn doctor_command(
                 }
             }
         }
-        let ok_message = outcome.result.message.clone();
-        let mut script_checks = vec![outcome.result];
-        script_checks.extend(doctor::check_mpv_log_dirs(&script_log::mpv_log_dirs(home)));
-        results.push(doctor::combine("mpv script", &ok_message, &script_checks));
+        script_row = Some(outcome.result);
+        mpv_issues.extend(doctor::check_mpv_log_dirs(&script_log::mpv_log_dirs(home)));
     } else if fix {
         println!("⚠ nothing to fix — mpv not found");
     }
+    let mut sections = vec![doctor::mpv_section(target_row, script_row, mpv_issues)];
 
     let root_checks = doctor::check_tracked_roots(config, home);
     let valid_roots: Vec<String> = root_checks
@@ -1769,12 +1764,12 @@ fn doctor_command(
         .filter(|c| c.valid)
         .map(|c| c.root.clone())
         .collect();
-    results.push(doctor::summarize_tracked_roots(&root_checks));
+    let library_headline = doctor::summarize_tracked_roots(&root_checks);
 
     let mut orphans = doctor::find_orphans(config, &state, &valid_roots, home);
     let folder_orphan_count = orphans.len();
 
-    let mut ani_cli_rows = Vec::new();
+    let mut ani_cli_section = None;
     if config.ani_cli.enabled {
         let history_path = ani_cli::history_path_here(&config.ani_cli, home);
         let history = history_path
@@ -1793,7 +1788,7 @@ fn doctor_command(
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "fzf".to_string());
         let ambiguous: Vec<String> = claims.ambiguous.iter().cloned().collect();
-        ani_cli_rows = doctor::check_ani_cli(&doctor::AniCliFacts {
+        ani_cli_section = Some(doctor::check_ani_cli(&doctor::AniCliFacts {
             command: &config.ani_cli.command,
             command_resolves: doctor::custom_command_resolves(&config.ani_cli.command),
             menu: &menu,
@@ -1805,14 +1800,22 @@ fn doctor_command(
             ambiguous: &ambiguous,
             // A forget run reports what it removes instead.
             stale: if forget_orphans { &[] } else { &stale },
-        });
+        }));
         orphans.extend(stale);
     }
 
-    if !forget_orphans || orphans.is_empty() {
-        results.push(doctor::orphan_check_result(&orphans[..folder_orphan_count]));
-    }
-    results.extend(ani_cli_rows);
+    // A forget run reports what it removes instead.
+    let library_issues = if forget_orphans {
+        Vec::new()
+    } else {
+        vec![doctor::orphan_check_result(&orphans[..folder_orphan_count])]
+    };
+    sections.push(doctor::Section {
+        label: "Library",
+        headline: library_headline,
+        issues: library_issues,
+    });
+    sections.extend(ani_cli_section);
 
     if forget_orphans && !orphans.is_empty() {
         let names: Vec<&str> = orphans.iter().map(|o| o.name.as_str()).collect();
@@ -1822,8 +1825,8 @@ fn doctor_command(
             "records"
         };
         println!("✓ removed {} stale {noun}", names.len());
-        for line in doctor::name_lines(&names, names.len()) {
-            println!("    {line}");
+        for name in &names {
+            println!("    {name}");
         }
         doctor::forget_orphans(&mut state, &orphans);
         if let Err(e) = state::write(state_path, &state) {
@@ -1834,7 +1837,7 @@ fn doctor_command(
         }
     }
 
-    match mal::mal_token_path() {
+    let mal_headline = match mal::mal_token_path() {
         Ok(token_path) => {
             let mal_client = mal::UreqClient;
             let status = mal::token_status(
@@ -1843,41 +1846,30 @@ fn doctor_command(
                 mal::resolve_client_id(config),
                 state::now_unix(),
             );
-            results.push(doctor::check_mal_auth(&status));
+            doctor::check_mal_auth(&status)
         }
         Err(e) => {
-            results.push(doctor::CheckResult::fail(
-                "MyAnimeList",
-                format!("could not resolve token path: {e}"),
-            ));
+            doctor::CheckResult::fail("MyAnimeList", format!("could not resolve token path: {e}"))
         }
-    }
+    };
+    sections.push(doctor::Section {
+        label: "MyAnimeList",
+        headline: mal_headline,
+        issues: Vec::new(),
+    });
 
-    for r in &results {
-        println!("{}", r.render());
-    }
-
+    println!("{}", doctor::render_sections(&sections));
     println!();
-    println!("{}", doctor_summary_line(&results));
+    println!("{}", doctor::summary_line(&sections));
 
-    if results.iter().any(|r| r.level == doctor::Level::Fail) {
+    if sections
+        .iter()
+        .flat_map(doctor::Section::shown)
+        .any(|r| r.level == doctor::Level::Fail)
+    {
         ExitCode::FAILURE
     } else {
         ExitCode::SUCCESS
-    }
-}
-
-/// "All checks passed." when every row is `Ok`; otherwise the count of `Warn`
-/// and `Fail` rows.
-fn doctor_summary_line(results: &[doctor::CheckResult]) -> String {
-    let issues = results
-        .iter()
-        .filter(|r| r.level != doctor::Level::Ok)
-        .count();
-    match issues {
-        0 => "All checks passed.".to_string(),
-        1 => "1 issue found.".to_string(),
-        n => format!("{n} issues found."),
     }
 }
 

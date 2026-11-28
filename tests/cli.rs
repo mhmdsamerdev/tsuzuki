@@ -537,8 +537,11 @@ fn doctor_detects_and_forgets_a_real_orphaned_record() {
     let doctor1 = run(home, &["doctor"]);
     let doctor1_stdout = stdout_of(&doctor1);
     assert!(
-        doctor1_stdout.contains("GoneShow"),
-        "doctor must name the specific orphaned series, got: {doctor1_stdout}"
+        doctor1_stdout.contains(
+            "\n             ⚠ 1 show no longer on disk\n\
+             \x20              → tsuzuki doctor --fix --forget-orphans\n"
+        ) && !doctor1_stdout.contains("GoneShow"),
+        "doctor must count the orphaned series without naming it, got: {doctor1_stdout}"
     );
 
     // A plain `doctor` never removes it; only `--fix --forget-orphans` does.
@@ -563,7 +566,7 @@ fn doctor_detects_and_forgets_a_real_orphaned_record() {
     // Re-running doctor no longer reports it.
     let doctor2_stdout = stdout_of(&run(home, &["doctor"]));
     assert!(
-        !doctor2_stdout.contains("GoneShow"),
+        !doctor2_stdout.contains("no longer on disk"),
         "got: {doctor2_stdout}"
     );
 }

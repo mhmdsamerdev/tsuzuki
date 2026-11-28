@@ -204,11 +204,17 @@ fn doctor_without_a_mal_login_does_not_count_it_as_an_issue() {
 
     let stdout = out(&o);
     assert!(
-        stdout.contains("✓ MyAnimeList — not set up (optional)\n  → tsuzuki sync login"),
+        stdout.contains(
+            "MyAnimeList  ✓ not set up (optional)\n\
+             \x20              → tsuzuki sync login\n"
+        ),
         "got: {stdout}"
     );
     // Only the custom mpv's unverifiable script remains.
-    assert!(stdout.ends_with("1 issue found.\n"), "got: {stdout}");
+    assert!(
+        stdout.ends_with("Everything works · 1 to review.\n"),
+        "got: {stdout}"
+    );
 }
 
 #[test]

@@ -144,6 +144,23 @@ fn write_file(path: &Path, contents: &str) {
     fs::write(path, contents).unwrap();
 }
 
+/// One `doctor` report section: its labelled line and the indented lines under it.
+fn section(stdout: &str, label: &str) -> String {
+    let mut lines = Vec::new();
+    for line in stdout.lines() {
+        if lines.is_empty() {
+            if line.starts_with(&format!("{label} ")) {
+                lines.push(line);
+            }
+        } else if line.starts_with(' ') {
+            lines.push(line);
+        } else {
+            break;
+        }
+    }
+    lines.join("\n")
+}
+
 fn stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
@@ -313,17 +330,14 @@ fn doctor_checks_and_fixes_only_the_target_and_names_other_installs() {
     env.install_flatpak();
 
     let before = stdout(&env.run(&["doctor"]));
-    assert!(
-        before.contains(
-            "✓ mpv — native (pinned)\n  → also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"\n"
-        ),
+    assert_eq!(
+        section(&before, "mpv"),
+        "mpv          ✓ native\n\
+         \x20              → also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
         "{before}"
     );
-    assert!(
-        before.contains("✗ mpv script — not installed (native)\n  → tsuzuki doctor --fix\n"),
-        "{before}"
-    );
-    assert!(!before.contains("mpv permissions"), "{before}");
 
     let fix = env.run(&["doctor", "--fix"]);
     assert!(
@@ -338,19 +352,27 @@ fn doctor_checks_and_fixes_only_the_target_and_names_other_installs() {
     assert!(!env.flatpak_script().exists(), "Flatpak isn't the target");
 
     let after = stdout(&env.run(&["doctor"]));
-    assert!(
-        after.contains("✓ mpv script — up to date (native)\n"),
+    assert_eq!(
+        section(&after, "mpv"),
+        "mpv          ✓ native, script up to date\n\
+         \x20              → also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"",
         "{after}"
     );
 }
 
 #[test]
-fn doctor_auto_reports_why_the_target_was_chosen() {
+fn doctor_auto_reports_the_chosen_target() {
     let env = Env::new("install = \"auto\"\n");
 
     let out = stdout(&env.run(&["doctor"]));
 
-    assert!(out.contains("✓ mpv — native (auto)\n"), "{out}");
+    assert_eq!(
+        section(&out, "mpv"),
+        "mpv          ✓ native\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
+        "{out}"
+    );
 }
 
 #[test]
@@ -361,9 +383,12 @@ fn doctor_custom_with_script_path_checks_and_fixes_that_path() {
     let script = env.home.join("my-mpv/tsuzuki.lua");
 
     let before = stdout(&env.run(&["doctor"]));
-    assert!(before.contains("✓ mpv — custom (pinned)\n"), "{before}");
-    assert!(
-        before.contains("✗ mpv script — not installed (custom)\n"),
+    assert_eq!(
+        section(&before, "mpv"),
+        "mpv          ✓ custom\n\
+         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
         "{before}"
     );
 
@@ -379,10 +404,12 @@ fn doctor_custom_without_script_path_warns_not_verified_and_does_not_fail_for_it
     let out = env.run(&["doctor", "--fix"]);
     let text = stdout(&out);
 
-    assert!(
-        text.contains(
-            "⚠ mpv script — not verified (custom)\n  → set [mpv] script_path in config.toml\n"
-        ),
+    assert_eq!(
+        section(&text, "mpv"),
+        "mpv          ✓ custom\n\
+         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
+         \x20            ⚠ script not verified\n\
+         \x20              → set [mpv] script_path in config.toml",
         "{text}"
     );
     assert!(!env.native_script().exists());
@@ -395,9 +422,12 @@ fn doctor_custom_command_not_found_fails() {
     let out = env.run(&["doctor"]);
 
     assert!(!out.status.success());
-    assert!(
-        stdout(&out)
-            .contains("✗ mpv — custom command not found\n  → check [mpv] command in config.toml\n"),
+    assert_eq!(
+        section(&stdout(&out), "mpv"),
+        "mpv          ✗ custom command not found\n\
+         \x20              → check [mpv] command in config.toml\n\
+         \x20            ⚠ script not verified\n\
+         \x20              → set [mpv] script_path in config.toml",
         "{}",
         stdout(&out)
     );
@@ -542,8 +572,11 @@ fn doctor_reports_a_blank_script_as_not_installed_and_fix_replaces_it() {
     let before = stdout(&env.run(&["doctor"]));
     env.run(&["doctor", "--fix"]);
 
-    assert!(
-        before.contains("✗ mpv script — not installed (native)\n  → tsuzuki doctor --fix\n"),
+    assert_eq!(
+        section(&before, "mpv"),
+        "mpv          ✓ native\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
         "{before}"
     );
     assert_eq!(
@@ -658,15 +691,16 @@ fn doctor_fix_with_a_dangling_script_symlink_fails_and_leaves_the_link() {
 
 // --- doctor: Flatpak access per tracked root ---
 
+/// The mpv section's lines about Flatpak folder access.
 fn permissions_lines(out: &Output) -> Vec<String> {
-    let text = stdout(out);
-    let mut lines = text.lines().peekable();
+    let mpv = section(&stdout(out), "mpv");
+    let mut lines = mpv.lines().peekable();
     let mut found = Vec::new();
     while let Some(line) = lines.next() {
-        if line.contains("mpv permissions") {
-            found.push(line.to_string());
-            while let Some(next) = lines.peek().filter(|l| l.starts_with("  →")) {
-                found.push(next.to_string());
+        if line.contains("can't see") || line.contains("folder access") {
+            found.push(line.trim_start().to_string());
+            while let Some(next) = lines.peek().filter(|l| l.trim_start().starts_with('→')) {
+                found.push(next.trim_start().to_string());
                 lines.next();
             }
         }
@@ -708,9 +742,9 @@ fn doctor_flatpak_names_a_symlinked_root_whose_target_is_hidden() {
     assert_eq!(
         permissions_lines(&out),
         vec![
-            format!("⚠ mpv permissions — mpv can't see: {}", hidden.display()),
+            format!("⚠ can't see: {}", hidden.display()),
             format!(
-                "  → flatpak override --user --filesystem={}:ro io.mpv.Mpv",
+                "→ flatpak override --user --filesystem={}:ro io.mpv.Mpv",
                 hidden.display()
             ),
         ]
@@ -718,7 +752,7 @@ fn doctor_flatpak_names_a_symlinked_root_whose_target_is_hidden() {
 }
 
 #[test]
-fn doctor_flatpak_with_host_read_only_access_reports_accessible() {
+fn doctor_flatpak_with_host_read_only_access_adds_no_row() {
     let env = Env::new("install = \"flatpak\"\n");
     env.install_flatpak();
     write_executable(&env.bin.join("flatpak"), "#!/bin/sh\necho read-only\n");
@@ -726,8 +760,12 @@ fn doctor_flatpak_with_host_read_only_access_reports_accessible() {
     let out = env.run(&["doctor"]);
 
     assert_eq!(
-        permissions_lines(&out),
-        vec!["✓ mpv permissions — tracked directories accessible"]
+        section(&stdout(&out), "mpv"),
+        "mpv          ✓ Flatpak\n\
+         \x20              → also found: native mpv; to use it, set [mpv] install = \"native\"\n\
+         \x20            ✗ script not installed\n\
+         \x20              → tsuzuki doctor --fix",
+        "accessible folders add no row"
     );
 }
 
@@ -742,8 +780,8 @@ fn doctor_flatpak_with_an_unusable_flatpak_cli_could_not_verify() {
     assert_eq!(
         permissions_lines(&out),
         vec![
-            "⚠ mpv permissions — could not verify",
-            "  → flatpak info --file-access=<root> io.mpv.Mpv"
+            "⚠ folder access not verified",
+            "→ flatpak info --file-access=<root> io.mpv.Mpv"
         ]
     );
 }
