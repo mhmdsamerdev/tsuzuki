@@ -2,6 +2,10 @@
 
 All notable changes to Tsuzuki are documented here.
 
+## [Unreleased]
+
+- `update` no longer fails with HTTP 403 when GitHub's API rate limit is reached.
+
 ## [v0.3.1]
 
 - Faster commands on large libraries: `status` and `resume` no longer walk every series, and mpv-log paths resolve with far fewer filesystem calls.

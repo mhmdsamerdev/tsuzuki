@@ -16,6 +16,8 @@ pub const CURL_MISSING: &str = "curl is not installed";
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    /// The URL the body came from, after redirects.
+    pub final_url: String,
 }
 
 #[derive(Debug)]
@@ -61,8 +63,9 @@ const CURL_ARGS: [&str; 14] = [
     "--write-out",
 ];
 
-/// Appended after the body, so the last three bytes of stdout are the status.
-const WRITE_OUT: &str = "%{http_code}";
+/// Appended after the body: a newline, the final URL, a newline, then the
+/// status, so the last three bytes of stdout are the status.
+const WRITE_OUT: &str = "\n%{url_effective}\n%{http_code}";
 
 /// Sends `req` with the system `curl`. A non-2xx status is still `Ok`; only a
 /// failure to get any HTTP response is an `Err`.
@@ -175,17 +178,22 @@ fn quote(value: &str) -> String {
     out
 }
 
-/// Splits stdout into the body and the trailing three-digit status.
+/// Splits stdout into the body, the final URL and the trailing three-digit
+/// status (see `WRITE_OUT`).
 fn parse_output(stdout: &[u8]) -> Option<HttpResponse> {
     let split = stdout.len().checked_sub(3)?;
-    let (body, code) = stdout.split_at(split);
+    let (rest, code) = stdout.split_at(split);
     let status: u16 = std::str::from_utf8(code).ok()?.parse().ok()?;
     if status == 0 {
         return None;
     }
+    let rest = rest.strip_suffix(b"\n")?;
+    let url_start = rest.iter().rposition(|&b| b == b'\n')?;
+    let (body, url) = rest.split_at(url_start);
     Some(HttpResponse {
         status,
         body: String::from_utf8_lossy(body).into_owned(),
+        final_url: String::from_utf8_lossy(&url[1..]).into_owned(),
     })
 }
 
@@ -320,25 +328,37 @@ mod tests {
 
     #[test]
     fn parse_output_splits_the_trailing_status_from_the_body() {
-        let resp = parse_output(b"{\"a\":1}200").unwrap();
-        assert_eq!((resp.status, resp.body.as_str()), (200, "{\"a\":1}"));
+        let resp = parse_output(b"{\"a\":1}\nhttps://x.example/a\n200").unwrap();
+        assert_eq!(
+            (resp.status, resp.body.as_str(), resp.final_url.as_str()),
+            (200, "{\"a\":1}", "https://x.example/a")
+        );
     }
 
     #[test]
     fn parse_output_keeps_digits_that_end_the_body() {
-        let resp = parse_output(b"id 12345404").unwrap();
+        let resp = parse_output(b"id 12345\nhttps://x.example/\n404").unwrap();
         assert_eq!((resp.status, resp.body.as_str()), (404, "id 12345"));
     }
 
     #[test]
     fn parse_output_empty_body_is_ok() {
-        let resp = parse_output(b"204").unwrap();
+        let resp = parse_output(b"\nhttps://x.example/\n204").unwrap();
         assert_eq!((resp.status, resp.body.as_str()), (204, ""));
     }
 
     #[test]
     fn parse_output_without_a_valid_status_is_none() {
-        for bad in [&b""[..], b"20", b"abc", b"body", b"000", b"\xff\xfe\xfd"] {
+        for bad in [
+            &b""[..],
+            b"20",
+            b"abc",
+            b"body",
+            b"\nhttps://x.example/\n000",
+            b"\xff\xfe\xfd",
+            // Status without the URL line.
+            b"{}200",
+        ] {
             assert!(parse_output(bad).is_none(), "{bad:?}");
         }
     }
@@ -413,7 +433,7 @@ mod tests {
     #[test]
     fn send_passes_fixed_args_and_the_config_on_stdin_and_never_the_secret() {
         let dir = tempdir().unwrap();
-        let curl = fake_curl(dir.path(), "{}200", 0);
+        let curl = fake_curl(dir.path(), "{}\nhttps://mal.example/token\n200", 0);
 
         let resp = send_fake(curl.as_os_str(), &post_req()).unwrap();
 
@@ -422,7 +442,7 @@ mod tests {
         assert_eq!(
             args,
             "-q\n--silent\n--config\n-\n--location\n--max-redirs\n10\n--proto-redir\n=https\n\
-             --connect-timeout\n15\n--max-time\n60\n--write-out\n%{http_code}\n"
+             --connect-timeout\n15\n--max-time\n60\n--write-out\n\n%{url_effective}\n%{http_code}\n"
         );
         assert_eq!(
             std::fs::read_to_string(dir.path().join("stdin")).unwrap(),
@@ -569,6 +589,7 @@ mod tests {
 
         let seen = server.join().unwrap();
         assert_eq!((resp.status, resp.body.as_str()), (200, "{\"ok\":true}"));
+        assert_eq!(resp.final_url, format!("{url}?q=one%20piece&limit=5"));
         assert!(
             seen[0].starts_with("GET /v2/anime?q=one%20piece&limit=5 HTTP/1.1\r\n"),
             "{}",

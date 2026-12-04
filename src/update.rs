@@ -6,8 +6,6 @@
 use std::fmt;
 use std::process::ExitStatus;
 
-use serde::Deserialize;
-
 use crate::http::{HttpResponse, Method, Request, send};
 
 /// The compiled-in crate version. Shared with `doctor`'s version banner.
@@ -48,9 +46,11 @@ fn github_repo() -> GithubRepo {
 }
 
 impl GithubRepo {
-    fn latest_release_api_url(&self) -> String {
+    /// Redirects to `.../releases/tag/<tag>`. Unlike the REST API it has no
+    /// 60-requests-an-hour limit per IP.
+    fn latest_release_url(&self) -> String {
         format!(
-            "https://api.github.com/repos/{}/{}/releases/latest",
+            "https://github.com/{}/{}/releases/latest",
             self.owner, self.name
         )
     }
@@ -63,7 +63,7 @@ impl GithubRepo {
     }
 }
 
-/// GitHub's API can reject requests without a `User-Agent` header.
+/// GitHub can reject requests without a `User-Agent` header.
 fn user_agent() -> String {
     format!(
         "tsuzuki/{} (+https://github.com/{}/{})",
@@ -118,10 +118,10 @@ impl UpdateStatus {
 }
 
 /// `Transport`: GitHub was never reached. `Rejected`: non-2xx response.
-/// `Parse`: 2xx body of an unexpected shape.
+/// `Parse`: a 2xx response that doesn't end on a release page.
 ///
-/// `Rejected` keeps only the status; GitHub's JSON error bodies would just
-/// add noise to the error line.
+/// `Rejected` keeps only the status; an error page body would just add noise
+/// to the error line.
 #[derive(Debug)]
 pub enum UpdateCheckError {
     Transport(String),
@@ -139,32 +139,31 @@ impl fmt::Display for UpdateCheckError {
     }
 }
 
-#[derive(Deserialize)]
-struct ReleaseJson {
-    tag_name: String,
-}
-
-/// GETs the latest-release endpoint, which already excludes drafts and
-/// pre-releases.
+/// GETs the latest-release page, which redirects to the newest published
+/// release (drafts and pre-releases excluded).
 fn fetch_latest_release(repo: &GithubRepo) -> Result<HttpResponse, UpdateCheckError> {
     let user_agent = user_agent();
     send(&Request {
         method: Method::Get,
-        url: &repo.latest_release_api_url(),
+        url: &repo.latest_release_url(),
         headers: &[("User-Agent", &user_agent)],
         form: &[],
     })
     .map_err(|e| UpdateCheckError::Transport(e.to_string()))
 }
 
-/// Checks the status, then extracts the release tag.
+/// Checks the status, then takes the tag from the redirect's final URL. A
+/// repo without releases doesn't redirect, so it has no `/releases/tag/`.
 fn parse_latest_release_tag(resp: &HttpResponse) -> Result<String, UpdateCheckError> {
     if !(200..300).contains(&resp.status) {
         return Err(UpdateCheckError::Rejected(resp.status));
     }
-    serde_json::from_str::<ReleaseJson>(&resp.body)
-        .map(|parsed| parsed.tag_name)
-        .map_err(|e| UpdateCheckError::Parse(e.to_string()))
+    let path = resp.final_url.split(['?', '#']).next().unwrap_or_default();
+    path.rsplit_once("/releases/tag/")
+        .map(|(_, tag)| tag)
+        .filter(|tag| !tag.is_empty() && !tag.contains('/'))
+        .map(str::to_string)
+        .ok_or_else(|| UpdateCheckError::Parse("no release found".to_string()))
 }
 
 fn compare_to_latest_tag(
@@ -283,8 +282,8 @@ mod tests {
             name: "project".to_string(),
         };
         assert_eq!(
-            repo.latest_release_api_url(),
-            "https://api.github.com/repos/someone/project/releases/latest"
+            repo.latest_release_url(),
+            "https://github.com/someone/project/releases/latest"
         );
         assert_eq!(
             repo.install_script_url(),
@@ -303,49 +302,52 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_valid_release_tag() {
-        let resp = HttpResponse {
-            status: 200,
-            body: r#"{"tag_name":"v9.9.9"}"#.to_string(),
-        };
-        assert_eq!(parse_latest_release_tag(&resp).unwrap(), "v9.9.9");
-    }
-
-    #[test]
-    fn missing_tag_name_is_a_parse_error() {
-        let resp = HttpResponse {
-            status: 200,
-            body: r#"{"name":"nothing useful"}"#.to_string(),
-        };
-        assert!(matches!(
-            parse_latest_release_tag(&resp),
-            Err(UpdateCheckError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn malformed_json_is_a_parse_error() {
-        let resp = HttpResponse {
-            status: 200,
-            body: "not json".to_string(),
-        };
-        assert!(matches!(
-            parse_latest_release_tag(&resp),
-            Err(UpdateCheckError::Parse(_))
-        ));
-    }
-
-    #[test]
-    fn a_non_2xx_status_is_rejected_carrying_only_the_status_code() {
-        let resp = HttpResponse {
-            status: 404,
-            body: r#"{"message":"Not Found","documentation_url":"https://example.com"}"#
-                .to_string(),
-        };
-        assert!(matches!(
-            parse_latest_release_tag(&resp),
-            Err(UpdateCheckError::Rejected(404))
-        ));
+    fn latest_release_tag_comes_from_the_final_url() {
+        let base = "https://github.com/o/r";
+        let cases: [(u16, &str, Result<&str, &str>); 7] = [
+            (
+                200,
+                "https://github.com/o/r/releases/tag/v9.9.9",
+                Ok("v9.9.9"),
+            ),
+            (
+                200,
+                "https://github.com/o/r/releases/tag/v1.0.0?x=1#y",
+                Ok("v1.0.0"),
+            ),
+            // A repo without releases doesn't redirect.
+            (200, "https://github.com/o/r/releases", Err("parse")),
+            (200, "https://github.com/o/r/releases/tag/", Err("parse")),
+            (
+                200,
+                "https://github.com/o/r/releases/tag/v1/extra",
+                Err("parse"),
+            ),
+            (
+                404,
+                "https://github.com/o/r/releases/latest",
+                Err("rejected"),
+            ),
+            (
+                429,
+                "https://github.com/o/r/releases/tag/v9.9.9",
+                Err("rejected"),
+            ),
+        ];
+        for (status, final_url, expected) in cases {
+            let resp = HttpResponse {
+                status,
+                body: "<html>ignored</html>".to_string(),
+                final_url: final_url.to_string(),
+            };
+            let got = parse_latest_release_tag(&resp);
+            match (got, expected) {
+                (Ok(tag), Ok(want)) => assert_eq!(tag, want, "{base} {final_url}"),
+                (Err(UpdateCheckError::Parse(_)), Err("parse")) => {}
+                (Err(UpdateCheckError::Rejected(s)), Err("rejected")) => assert_eq!(s, status),
+                (got, want) => panic!("{final_url}: got {got:?}, want {want:?}"),
+            }
+        }
     }
 
     #[test]

@@ -834,6 +834,7 @@ mod tests {
             Ok(HttpResponse {
                 status,
                 body: String::new(),
+                final_url: String::new(),
             })
         }
     }
@@ -845,6 +846,7 @@ mod tests {
                 Ok((status, body)) => Ok(HttpResponse {
                     status: *status,
                     body: body.clone(),
+                    final_url: String::new(),
                 }),
                 Err(m) => Err(HttpError(m.clone())),
             }

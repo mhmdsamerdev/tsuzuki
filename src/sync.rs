@@ -1136,7 +1136,11 @@ mod tests {
                 panic!("FakeClient: no queued response for get({url})");
             }
             let (status, body) = responses.remove(0);
-            Ok(HttpResponse { status, body })
+            Ok(HttpResponse {
+                status,
+                body,
+                final_url: url.to_string(),
+            })
         }
 
         fn patch_form(
@@ -1154,6 +1158,7 @@ mod tests {
             Ok(HttpResponse {
                 status: self.patch_status.get(),
                 body: "{}".to_string(),
+                final_url: url.to_string(),
             })
         }
     }
