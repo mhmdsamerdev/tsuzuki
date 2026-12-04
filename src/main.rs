@@ -1937,77 +1937,9 @@ fn update_command() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::tempdir;
+    use crate::testutil::{TempDir, tempdir};
     use std::fs;
     use std::time::{Duration, Instant};
-
-    #[test]
-    fn start_verb_matches_each_status() {
-        assert_eq!(
-            [
-                start_verb(Some(Status::Paused)),
-                start_verb(Some(Status::Dropped)),
-                start_verb(Some(Status::Completed)),
-                start_verb(None),
-            ],
-            ["Resuming", "Rewatching", "Rewatching", "Starting"]
-        );
-    }
-
-    fn status_overview(episode: Option<u32>, position: Option<f64>) -> overview::SeriesOverview {
-        overview::SeriesOverview {
-            root: "/anime".to_string(),
-            name: "Monster".to_string(),
-            status: Some(Status::InProgress),
-            episode_number: episode,
-            season_number: None,
-            position_seconds: position,
-            file_count: 74,
-        }
-    }
-
-    #[test]
-    fn status_line_appends_position_only_when_past_zero() {
-        let lines: Vec<String> = [
-            Some(0.0),
-            Some(0.4),
-            Some(0.5),
-            Some(400.0),
-            Some(3725.0),
-            None,
-        ]
-        .into_iter()
-        .map(|p| status_line(&status_overview(Some(9), p)))
-        .collect();
-        assert_eq!(
-            lines,
-            [
-                "Monster — ep. 9",
-                "Monster — ep. 9",
-                "Monster — ep. 9 (00:01)",
-                "Monster — ep. 9 (06:40)",
-                "Monster — ep. 9 (1:02:05)",
-                "Monster — ep. 9",
-            ]
-        );
-    }
-
-    #[test]
-    fn position_suffix_is_empty_until_the_position_rounds_past_zero() {
-        let suffixes: Vec<String> = [None, Some(0.0), Some(0.4), Some(0.5), Some(3725.0)]
-            .into_iter()
-            .map(|p| position_suffix(&status_overview(Some(9), p)))
-            .collect();
-        assert_eq!(suffixes, ["", "", "", " (00:01)", " (1:02:05)"]);
-    }
-
-    #[test]
-    fn status_line_unknown_episode_still_shows_position() {
-        assert_eq!(
-            status_line(&status_overview(None, Some(90.0))),
-            "Monster — unknown episode (01:30)"
-        );
-    }
 
     fn touch(path: &Path) {
         if let Some(parent) = path.parent() {
@@ -2056,54 +1988,89 @@ mod tests {
         }
     }
 
+    // --- rendering ---
+
+    fn status_overview(episode: Option<u32>, position: Option<f64>) -> overview::SeriesOverview {
+        overview::SeriesOverview {
+            root: "/anime".to_string(),
+            name: "Monster".to_string(),
+            status: Some(Status::InProgress),
+            episode_number: episode,
+            season_number: None,
+            position_seconds: position,
+            file_count: 74,
+        }
+    }
+
     #[test]
-    fn unchanged_sync_outcomes_are_silent_and_summarize_as_no_changes() {
-        let outcome = sync::SeriesOutcome {
+    fn status_lines_show_the_position_only_once_it_rounds_past_zero() {
+        let cases = [
+            (None, "", "Monster — ep. 9"),
+            (Some(0.0), "", "Monster — ep. 9"),
+            (Some(0.4), "", "Monster — ep. 9"),
+            (Some(0.5), " (00:01)", "Monster — ep. 9 (00:01)"),
+            (Some(400.0), " (06:40)", "Monster — ep. 9 (06:40)"),
+            (Some(3725.0), " (1:02:05)", "Monster — ep. 9 (1:02:05)"),
+        ];
+        for (position, suffix, line) in cases {
+            let overview = status_overview(Some(9), position);
+            assert_eq!(position_suffix(&overview), suffix, "{position:?}");
+            assert_eq!(status_line(&overview), line, "{position:?}");
+        }
+        assert_eq!(
+            status_line(&status_overview(None, Some(90.0))),
+            "Monster — unknown episode (01:30)"
+        );
+    }
+
+    #[test]
+    fn start_verb_matches_each_status() {
+        assert_eq!(
+            [
+                start_verb(Some(Status::Paused)),
+                start_verb(Some(Status::Dropped)),
+                start_verb(Some(Status::Completed)),
+                start_verb(None),
+            ],
+            ["Resuming", "Rewatching", "Rewatching", "Starting"]
+        );
+    }
+
+    #[test]
+    fn sync_output_is_silent_when_unchanged_and_one_short_line_per_change() {
+        use sync::{MalListStatus, MergeAction, OutcomeKind};
+        let outcome = |name: &str, kind| sync::SeriesOutcome {
             root: "~/Anime".to_string(),
-            name: "Hinamatsuri".to_string(),
-            kind: sync::OutcomeKind::Merged {
-                mal_id: 36_207,
-                action: sync::MergeAction::NoOp,
-            },
+            name: name.to_string(),
+            kind,
+        };
+        let merged = |action| OutcomeKind::Merged {
+            mal_id: 36_207,
+            action,
         };
 
-        assert!(sync_outcome_lines(&outcome, None).is_empty());
+        let unchanged = outcome("Hinamatsuri", merged(MergeAction::NoOp));
+        assert_eq!(sync_outcome_lines(&unchanged, None), Vec::<String>::new());
         assert_eq!(
-            sync_outcome_lines(&outcome, Some(9)),
+            sync_outcome_lines(&unchanged, Some(9)),
             vec!["✓ Hinamatsuri — episode 9 synced"]
         );
-        assert_eq!(sync_summary_line(0, 0, 0), "no changes");
-    }
 
-    #[test]
-    fn status_only_sync_outcome_reports_the_new_mal_list() {
-        let outcome = sync::SeriesOutcome {
-            root: "~/Anime".to_string(),
-            name: "Hinamatsuri".to_string(),
-            kind: sync::OutcomeKind::Merged {
-                mal_id: 36_207,
-                action: sync::MergeAction::RemoteStatus(sync::MalListStatus::Watching),
-            },
-        };
-
+        let status_only = outcome(
+            "Hinamatsuri",
+            merged(MergeAction::RemoteStatus(MalListStatus::Watching)),
+        );
         assert_eq!(
-            sync_outcome_lines(&outcome, None),
+            sync_outcome_lines(&status_only, None),
             vec!["✓ Hinamatsuri — moved to Watching"]
         );
-    }
 
-    #[test]
-    fn unreachable_sync_outcome_renders_one_short_line_and_skipped_note() {
-        let outcome = sync::SeriesOutcome {
-            root: "~/Anime".to_string(),
-            name: "Gurren Lagann".to_string(),
-            kind: sync::OutcomeKind::Unreachable(
-                "no internet connection (DNS lookup failed)".to_string(),
-            ),
-        };
-
+        let offline = outcome(
+            "Gurren Lagann",
+            OutcomeKind::Unreachable("no internet connection (DNS lookup failed)".to_string()),
+        );
         assert_eq!(
-            sync_outcome_lines(&outcome, None),
+            sync_outcome_lines(&offline, None),
             vec![
                 "✗ Gurren Lagann — can't reach MyAnimeList: no internet connection (DNS lookup failed)"
             ]
@@ -2113,31 +2080,36 @@ mod tests {
             Some("  3 more skipped — try again when online".to_string())
         );
         assert_eq!(sync_skipped_line(2, 2), None);
+        assert_eq!(sync_summary_line(0, 0, 0), "no changes");
         assert_eq!(sync_summary_line(1, 0, 1), "1 synced, 1 failed");
     }
 
     #[test]
-    fn open_in_browser_with_a_missing_program_is_not_found() {
+    fn open_in_browser_reports_a_missing_program_and_accepts_a_startable_one() {
         let err = open_in_browser("/definitely/not/here/xdg-open", "https://example.com")
             .expect_err("a missing program cannot start");
         assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+        open_in_browser("true", "https://example.com").unwrap();
     }
 
-    #[test]
-    fn open_in_browser_with_a_startable_program_is_ok() {
-        assert_eq!(open_in_browser("true", "https://example.com").unwrap(), ());
+    // --- `--root` between identically named series ---
+
+    /// `Monster` under two tracked roots, both in progress.
+    struct TwoRoots {
+        _dir: TempDir,
+        root_a: PathBuf,
+        root_b: PathBuf,
+        config: Config,
+        state_path: PathBuf,
+        state: State,
     }
 
-    // `pause`/`drop` `--root` disambiguation between identically named series.
-
-    #[test]
-    fn pause_command_root_disambiguates_between_two_real_identically_named_series() {
+    fn two_roots() -> TwoRoots {
         let dir = tempdir().unwrap();
         let root_a = dir.path().join("Anime");
         let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("Monster").join("ep01.mkv"));
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
+        touch(&root_a.join("Monster/ep01.mkv"));
+        touch(&root_b.join("Monster/ep01.mkv"));
         let config = tracked_config(&[&root_a, &root_b]);
         let state_path = dir.path().join("state.toml");
         let state = State {
@@ -2145,214 +2117,101 @@ mod tests {
                 record(&root_a, "Monster", Status::InProgress),
                 record(&root_b, "Monster", Status::InProgress),
             ],
-
             mal_links: Vec::new(),
         };
         state::write(&state_path, &state).unwrap();
+        TwoRoots {
+            _dir: dir,
+            root_a,
+            root_b,
+            config,
+            state_path,
+            state,
+        }
+    }
 
+    #[test]
+    fn pause_and_drop_with_root_touch_only_that_roots_series() {
+        let monster = ["Monster".to_string()];
+        for (verb, expected) in [("pause", Status::Paused), ("drop", Status::Dropped)] {
+            let t = two_roots();
+            let exit = match verb {
+                "pause" => pause_command(&monster, Some(&t.root_b), &t.config, &t.state_path, None),
+                _ => drop_command(&monster, Some(&t.root_b), &t.config, &t.state_path, None),
+            };
+            assert_eq!(exit, ExitCode::SUCCESS, "{verb}");
+
+            let after = state::read(&t.state_path).unwrap();
+            let status = |root: &Path| {
+                after
+                    .find(&root.to_string_lossy(), "Monster")
+                    .unwrap()
+                    .status
+            };
+            assert_eq!(status(&t.root_b), expected, "{verb}: the --root series");
+            assert_eq!(
+                status(&t.root_a),
+                Status::InProgress,
+                "{verb}: the other root's series"
+            );
+        }
+    }
+
+    #[test]
+    fn pause_and_sync_link_without_root_on_a_real_collision_are_ambiguous_and_change_nothing() {
+        let t = two_roots();
         let exit = pause_command(
             &["Monster".to_string()],
-            Some(&root_b),
-            &config,
-            &state_path,
+            None,
+            &t.config,
+            &t.state_path,
             None,
         );
-        assert_eq!(exit, ExitCode::SUCCESS);
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after
-                .find(&root_b.to_string_lossy(), "Monster")
-                .unwrap()
-                .status,
-            Status::Paused,
-            "the --root-specified series must be paused"
-        );
-        assert_eq!(
-            after
-                .find(&root_a.to_string_lossy(), "Monster")
-                .unwrap()
-                .status,
-            Status::InProgress,
-            "the identically-named series under the OTHER root must be completely untouched"
-        );
-    }
-
-    #[test]
-    fn drop_command_root_disambiguates_between_two_real_identically_named_series() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("Monster").join("ep01.mkv"));
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
-        let config = tracked_config(&[&root_a, &root_b]);
-        let state_path = dir.path().join("state.toml");
-        let state = State {
-            series: vec![
-                record(&root_a, "Monster", Status::InProgress),
-                record(&root_b, "Monster", Status::InProgress),
-            ],
-
-            mal_links: Vec::new(),
-        };
-        state::write(&state_path, &state).unwrap();
-
-        let exit = drop_command(
-            &["Monster".to_string()],
-            Some(&root_a),
-            &config,
-            &state_path,
-            None,
-        );
-        assert_eq!(exit, ExitCode::SUCCESS);
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after
-                .find(&root_a.to_string_lossy(), "Monster")
-                .unwrap()
-                .status,
-            Status::Dropped
-        );
-        assert_eq!(
-            after
-                .find(&root_b.to_string_lossy(), "Monster")
-                .unwrap()
-                .status,
-            Status::InProgress,
-            "the identically-named series under the OTHER root must be completely untouched"
-        );
-    }
-
-    #[test]
-    fn pause_command_without_root_on_a_real_collision_is_ambiguous_and_mutates_nothing() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("Monster").join("ep01.mkv"));
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
-        let config = tracked_config(&[&root_a, &root_b]);
-        let state_path = dir.path().join("state.toml");
-        let state = State {
-            series: vec![
-                record(&root_a, "Monster", Status::InProgress),
-                record(&root_b, "Monster", Status::InProgress),
-            ],
-
-            mal_links: Vec::new(),
-        };
-        state::write(&state_path, &state).unwrap();
-
-        let exit = pause_command(&["Monster".to_string()], None, &config, &state_path, None);
         assert_eq!(exit, ExitCode::FAILURE);
+        assert_eq!(state::read(&t.state_path).unwrap(), t.state);
 
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after, state,
-            "an ambiguous pause must mutate neither record"
-        );
+        // `--root` is resolved before any network call.
+        let exit = sync_link_command("Monster", 42, None, &t.config, &t.state_path, None);
+        assert_eq!(exit, ExitCode::FAILURE);
+        assert_eq!(state::read(&t.state_path).unwrap(), t.state);
     }
 
-    // `sync_link_command` resolves `--root` before any network call, so only the
-    // ambiguous case is testable here; the linking itself is covered in `sync.rs`.
-
     #[test]
-    fn sync_link_command_without_root_on_a_real_collision_is_ambiguous_and_mutates_nothing() {
+    fn explicit_play_root_reaches_the_series_under_that_root() {
         let dir = tempdir().unwrap();
         let root_a = dir.path().join("Anime");
         let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("Monster").join("ep01.mkv"));
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
-        let config = tracked_config(&[&root_a, &root_b]);
-        let state_path = dir.path().join("state.toml");
-        let state = State {
-            series: vec![
-                record(&root_a, "Monster", Status::InProgress),
-                record(&root_b, "Monster", Status::InProgress),
-            ],
-            mal_links: Vec::new(),
-        };
-        state::write(&state_path, &state).unwrap();
-
-        let exit = sync_link_command("Monster", 42, None, &config, &state_path, None);
-        assert_eq!(
-            exit,
-            ExitCode::FAILURE,
-            "ambiguous --root resolution must fail before any network call is attempted"
-        );
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after, state,
-            "an ambiguous sync link must mutate nothing — no mal_links entry, no series changes"
-        );
-    }
-
-    // `explicit_play` `--root` disambiguation, proven by exit code: only one
-    // root's series has episodes.
-
-    #[test]
-    fn explicit_play_root_disambiguates_between_two_real_identically_named_series() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        // root_a's "Monster" has no video files.
+        // Only root_b's Monster has an episode, so the exit code shows which was reached.
         fs::create_dir_all(root_a.join("Monster")).unwrap();
-        // root_b's "Monster" has an episode.
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
+        touch(&root_b.join("Monster/ep01.mkv"));
         let config = tracked_config(&[&root_a, &root_b]);
         let state = State::default();
+        let play = |root: &Path| {
+            explicit_play(
+                "Monster",
+                Some(root),
+                &config,
+                &state,
+                &dir.path().join("state.toml"),
+                &true_launch(dir.path()),
+                None,
+                "resume",
+                "Resuming",
+            )
+        };
 
-        let exit_a = explicit_play(
-            "Monster",
-            Some(&root_a),
-            &config,
-            &state,
-            &dir.path().join("state.toml"),
-            &true_launch(dir.path()),
-            None,
-            "resume",
-            "Resuming",
-        );
-        assert_eq!(
-            exit_a,
-            ExitCode::FAILURE,
-            "root_a's Monster has zero episodes — resolving there must fail"
-        );
-
-        let exit_b = explicit_play(
-            "Monster",
-            Some(&root_b),
-            &config,
-            &state,
-            &dir.path().join("state.toml"),
-            &true_launch(dir.path()),
-            None,
-            "resume",
-            "Resuming",
-        );
-        assert_eq!(
-            exit_b,
-            ExitCode::SUCCESS,
-            "root_b's Monster has a real episode — --root must have actually reached it, \
-             not silently resolved to root_a (or anywhere else) regardless of the flag"
-        );
+        assert_eq!(play(&root_a), ExitCode::FAILURE);
+        assert_eq!(play(&root_b), ExitCode::SUCCESS);
     }
 
     #[test]
-    fn resume_command_explicit_arg_bypasses_the_picker_even_when_a_tty_is_available() {
-        // Two in_progress series with `is_tty: true`: the bare path would reach
-        // the real picker. Run with a timeout so a regression fails instead of
-        // hanging.
+    fn resume_with_an_explicit_series_bypasses_the_picker_even_on_a_tty() {
+        // Two in-progress series and `is_tty: true`: the bare path would reach the
+        // picker. A timeout turns a regression into a failure instead of a hang.
         let dir = tempdir().unwrap();
         let root = dir.path().join("Anime");
-        touch(&root.join("Monster").join("ep01.mkv"));
-        touch(&root.join("One Piece").join("ep01.mkv"));
-
+        touch(&root.join("Monster/ep01.mkv"));
+        touch(&root.join("One Piece/ep01.mkv"));
         let config = tracked_config(&[&root]);
         let state_path = dir.path().join("state.toml");
         let state = State {
@@ -2360,20 +2219,16 @@ mod tests {
                 record(&root, "Monster", Status::InProgress),
                 record(&root, "One Piece", Status::InProgress),
             ],
-
             mal_links: Vec::new(),
         };
         state::write(&state_path, &state).unwrap();
-
         let series = Some("Monster".to_string());
+
         let exit = wait_with_timeout(
             move || resume_command(series, None, &config, &state_path, None, true),
             Duration::from_secs(5),
         )
-        .expect(
-            "resume_command with an explicit series arg did not return within the timeout — \
-             likely a regression that reached the interactive picker despite an explicit arg",
-        );
+        .expect("resume with an explicit series did not return: it reached the picker");
 
         assert_eq!(exit, ExitCode::SUCCESS);
     }
@@ -2397,131 +2252,71 @@ mod tests {
         }
     }
 
-    // `doctor_command` wiring: orphan detection and the `--fix`/`--forget-orphans`
-    // flow. The individual checks are tested in `doctor.rs`.
+    // --- doctor wiring: the individual checks are tested in `doctor.rs` ---
 
-    fn state_with_orphan(root: &Path) -> State {
-        State {
-            series: vec![record(root, "GoneSeries", Status::InProgress)],
-            mal_links: Vec::new(),
+    #[test]
+    fn doctor_forgets_orphans_only_with_fix_and_forget_orphans_together() {
+        // (fix, forget_orphans, names left in state)
+        let cases: [(bool, bool, &[&str]); 3] = [
+            (false, false, &["GoneSeries", "StillHere"]),
+            (true, false, &["GoneSeries", "StillHere"]),
+            (true, true, &["StillHere"]),
+        ];
+        for (fix, forget, expected) in cases {
+            let dir = tempdir().unwrap();
+            let home = dir.path().join("home");
+            let root = home.join("Anime");
+            touch(&root.join("StillHere/ep01.mkv"));
+            // "GoneSeries" is tracked in state but has no folder on disk.
+            let config = tracked_config(&[&root]);
+            let state_path = dir.path().join("state.toml");
+            let before = State {
+                series: vec![
+                    record(&root, "GoneSeries", Status::InProgress),
+                    record(&root, "StillHere", Status::InProgress),
+                ],
+                mal_links: Vec::new(),
+            };
+            state::write(&state_path, &before).unwrap();
+
+            // The exit code is not asserted: unrelated mpv checks may fail on this home.
+            let _ = doctor_command(fix, forget, &config, &state_path, Some(&home));
+
+            let names: Vec<String> = state::read(&state_path)
+                .unwrap()
+                .series
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            assert_eq!(names, expected, "fix={fix} forget={forget}");
         }
-    }
 
-    #[test]
-    fn doctor_without_flags_reports_an_orphan_but_leaves_state_untouched() {
+        // With no orphans, even the destructive flags leave state as it was.
         let dir = tempdir().unwrap();
         let home = dir.path().join("home");
-        fs::create_dir_all(&home).unwrap();
         let root = home.join("Anime");
-        fs::create_dir_all(&root).unwrap(); // root exists, "GoneSeries" under it does not
-
-        let config = tracked_config(&[&root]);
-        let state_path = dir.path().join("state.toml");
-        let before = state_with_orphan(&root);
-        state::write(&state_path, &before).unwrap();
-
-        let exit = doctor_command(false, false, &config, &state_path, Some(&home));
-        // Exit code unasserted: unrelated mpv checks may FAIL on this home.
-        let _ = exit;
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after, before,
-            "doctor without --forget-orphans must never mutate state.toml"
-        );
-    }
-
-    #[test]
-    fn doctor_fix_alone_does_not_clear_orphans() {
-        let dir = tempdir().unwrap();
-        let home = dir.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let root = home.join("Anime");
-        fs::create_dir_all(&root).unwrap();
-
-        let config = tracked_config(&[&root]);
-        let state_path = dir.path().join("state.toml");
-        let before = state_with_orphan(&root);
-        state::write(&state_path, &before).unwrap();
-
-        let exit = doctor_command(true, false, &config, &state_path, Some(&home));
-        let _ = exit;
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after.series.len(),
-            1,
-            "--fix alone must not clear orphaned records — that needs --forget-orphans too"
-        );
-    }
-
-    #[test]
-    fn doctor_fix_forget_orphans_clears_confirmed_orphans_and_leaves_the_rest_untouched() {
-        let dir = tempdir().unwrap();
-        let home = dir.path().join("home");
-        fs::create_dir_all(&home).unwrap();
-        let root = home.join("Anime");
-        touch(&root.join("StillHere").join("ep01.mkv"));
-        // "GoneSeries" is tracked in state but has no folder on disk.
-
-        let config = tracked_config(&[&root]);
-        let state_path = dir.path().join("state.toml");
-        let before = State {
-            series: vec![
-                record(&root, "GoneSeries", Status::InProgress),
-                record(&root, "StillHere", Status::InProgress),
-            ],
-
-            mal_links: Vec::new(),
-        };
-        state::write(&state_path, &before).unwrap();
-
-        let exit = doctor_command(true, true, &config, &state_path, Some(&home));
-        // Exit code unasserted: unrelated checks may FAIL on this home.
-        let _ = exit;
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(
-            after.series.len(),
-            1,
-            "exactly the orphaned record must be gone"
-        );
-        assert_eq!(after.series[0].name, "StillHere");
-    }
-
-    #[test]
-    fn doctor_with_no_orphans_reports_the_orphan_check_as_ok() {
-        let dir = tempdir().unwrap();
-        let home = dir.path().join("home");
-        touch(&home.join("Anime").join("Monster").join("ep01.mkv"));
-        let root = home.join("Anime");
-
+        touch(&root.join("Monster/ep01.mkv"));
         let config = tracked_config(&[&root]);
         let state_path = dir.path().join("state.toml");
         let before = State {
             series: vec![record(&root, "Monster", Status::InProgress)],
-
             mal_links: Vec::new(),
         };
         state::write(&state_path, &before).unwrap();
-
-        // The exit code is not asserted: unrelated mpv checks may FAIL on this home.
-        let _ = doctor_command(false, false, &config, &state_path, Some(&home));
-
-        let after = state::read(&state_path).unwrap();
-        assert_eq!(after, before);
+        let _ = doctor_command(true, true, &config, &state_path, Some(&home));
+        assert_eq!(state::read(&state_path).unwrap(), before);
     }
+
+    // --- playback ---
 
     #[test]
     fn playback_target_flags_a_lost_record_only_for_live_statuses_with_a_missing_file() {
         let dir = tempdir().unwrap();
         let root = dir.path();
-        fs::create_dir_all(root.join("Ajin/S01")).unwrap();
-        fs::File::create(root.join("Ajin/S01/ep01.mkv")).unwrap();
+        touch(&root.join("Ajin/S01/ep01.mkv"));
         let mut config = Config::default();
         config.roots.paths.push(root.to_string_lossy().into_owned());
         let root_str = root.to_string_lossy().into_owned();
-
         let flagged = |status: Status, path: &str| {
             let mut r = record(root, "Ajin", status);
             r.current_relative_path = path.to_string();
