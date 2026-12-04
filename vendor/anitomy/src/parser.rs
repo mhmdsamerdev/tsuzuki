@@ -1,10 +1,9 @@
-use std::{borrow::Cow, sync::OnceLock};
-
-use regex::Regex;
+use std::borrow::Cow;
 
 use crate::{
     element::{Element, ElementKind},
     keyword::KeywordKind,
+    matchers,
     tokenizer::{combine_tokens, is_dash, opposite_bracket, Token},
     utils::*,
     Options,
@@ -134,10 +133,7 @@ fn parse_file_checksum<'a>(tokens: &mut [Token<'a>]) -> Option<Element<'a>> {
 
 // A video resolution can be in `1080p` or `1920x1080` format
 fn is_video_resolution(input: &str) -> bool {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX
-        .get_or_init(|| Regex::new(r#"^\d{3,4}(?:[ip]|[xX×]\d{3,4}[ip]?)$"#).unwrap())
-        .is_match(input)
+    matchers::is_video_resolution(input)
 }
 
 fn parse_video_resolution<'a>(tokens: &mut [Token<'a>], results: &mut Vec<Element<'a>>) {
@@ -399,23 +395,6 @@ fn parse_volume<'a>(tokens: &mut [Token<'a>], results: &mut Vec<Element<'a>>) {
     // }
 }
 
-fn episode_prefix_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| {
-        Regex::new(r#"^(?:E|[Ee][Pp]|Eps)(\d{1,4}(?:\.5)?)(?:[vV](\d))?$"#).unwrap()
-    })
-}
-
-fn season_and_episode_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r#"^S?(\d{1,2})(?:-S?(\d{1,2}))?(?:x|[ ._-x]?EP?)(\d{1,4})(?:-(?:EP?)?(\d{1,4}))?(?:[vV](\d))?$"#).unwrap())
-}
-
-fn number_sign_episode_regex() -> &'static Regex {
-    static REGEX: OnceLock<Regex> = OnceLock::new();
-    REGEX.get_or_init(|| Regex::new(r#"[#＃](\d{1,4})(?:[-~&+](\d{1,4}))?(?:[vV](\d))?"#).unwrap())
-}
-
 fn parse_number_in_number_episode<'a>(tokens: &mut [Token<'a>]) -> Option<Element<'a>> {
     // Number comes before another number (e.g. `8 & 10`, `01 of 24`)
     // Once again, a lot of this tom foolery is because of mutability
@@ -558,17 +537,17 @@ fn parse_episode<'a>(tokens: &mut [Token<'a>], results: &mut Vec<Element<'a>>, k
     }
 
     for token in tokens.iter_mut().filter(|t| t.is_free()) {
-        if let Some(m) = episode_prefix_regex().captures(token.value) {
+        if let Some((number, version)) = matchers::episode_prefix(token.value) {
             results.push(Element {
                 kind,
-                value: m.get(1).unwrap().as_str().into(),
+                value: number.into(),
                 position: token.position,
             });
             token.mark_known();
-            if let Some(inner) = m.get(2) {
+            if let Some(inner) = version {
                 results.push(Element {
                     kind: ElementKind::ReleaseVersion,
-                    value: inner.as_str().into(),
+                    value: inner.into(),
                     position: token.position,
                 });
             }
@@ -610,38 +589,38 @@ fn parse_episode<'a>(tokens: &mut [Token<'a>], results: &mut Vec<Element<'a>>, k
 
     // Season and episode (e.g. `2x01`, `S01E03`, `S01-02xE001-150`)
     for token in tokens.iter_mut().filter(|t| t.is_free()) {
-        if let Some(captures) = season_and_episode_regex().captures(token.value) {
-            if captures[1].parse::<u8>().unwrap_or_default() != 0 {
+        if let Some(found) = matchers::season_and_episode(token.value) {
+            if found.season.parse::<u8>().unwrap_or_default() != 0 {
                 results.push(Element {
                     kind: ElementKind::Season,
-                    value: captures.get(1).unwrap().as_str().into(),
+                    value: found.season.into(),
                     position: token.position,
                 });
                 token.mark_known();
-                if let Some(inner) = captures.get(2) {
+                if let Some(inner) = found.season_end {
                     results.push(Element {
                         kind: ElementKind::Season,
-                        value: inner.as_str().into(),
+                        value: inner.into(),
                         position: token.position,
                     });
                 }
 
                 results.push(Element {
                     kind,
-                    value: captures.get(3).unwrap().as_str().into(),
+                    value: found.episode.into(),
                     position: token.position,
                 });
-                if let Some(inner) = captures.get(4) {
+                if let Some(inner) = found.episode_end {
                     results.push(Element {
                         kind,
-                        value: inner.as_str().into(),
+                        value: inner.into(),
                         position: token.position,
                     });
                 }
-                if let Some(inner) = captures.get(5) {
+                if let Some(inner) = found.version {
                     results.push(Element {
                         kind: ElementKind::ReleaseVersion,
-                        value: inner.as_str().into(),
+                        value: inner.into(),
                         position: token.position,
                     });
                 }
@@ -668,24 +647,24 @@ fn parse_episode<'a>(tokens: &mut [Token<'a>], results: &mut Vec<Element<'a>>, k
 
     // Number sign, e.g. #01 or #02-03v2
     for token in tokens.iter_mut().filter(|t| t.is_free()) {
-        if let Some(captures) = number_sign_episode_regex().captures(token.value) {
+        if let Some((number, end, version)) = matchers::number_sign_episode(token.value) {
             token.mark_known();
             results.push(Element {
                 kind,
-                value: captures.get(1).unwrap().as_str().into(),
+                value: number.into(),
                 position: token.position,
             });
-            if let Some(inner) = captures.get(2) {
+            if let Some(inner) = end {
                 results.push(Element {
                     kind,
-                    value: inner.as_str().into(),
+                    value: inner.into(),
                     position: token.position,
                 });
             }
-            if let Some(inner) = captures.get(3) {
+            if let Some(inner) = version {
                 results.push(Element {
                     kind: ElementKind::ReleaseVersion,
-                    value: inner.as_str().into(),
+                    value: inner.into(),
                     position: token.position,
                 });
             }

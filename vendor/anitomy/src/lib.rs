@@ -3,6 +3,7 @@ use wasm_bindgen::prelude::*;
 
 pub(crate) mod element;
 pub(crate) mod keyword;
+pub(crate) mod matchers;
 pub(crate) mod options;
 pub(crate) mod parser;
 pub(crate) mod tokenizer;

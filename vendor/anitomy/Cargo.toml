@@ -14,7 +14,6 @@ crate-type = ["cdylib", "rlib"]
 # https://github.com/rust-phf/rust-phf/pull/309
 phf = { version = "0.12", features = ["macros", "uncased"] }   # Change made by Tsuzuki: was the edef1c fork
 uncased = "0.9.10"
-regex = "1"
 serde = { version = "1.0.200", features = ["derive"], optional = true }
 wasm-bindgen = { version = "0.2", optional = true }
 
