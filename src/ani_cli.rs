@@ -5,7 +5,7 @@
 //! watching; it only says which titles are ani-cli's, so an unrelated stream
 //! can't be mistaken for one.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -148,8 +148,6 @@ pub enum Verdict {
     Claimed(Claim),
     /// Right shape but a fractional episode (`12.5`); episodes are integers.
     Decimal,
-    /// The title matches several history lines, so the show can't be told.
-    Ambiguous(String),
     /// Not ani-cli's: a local file, no title, no episode suffix, or a title
     /// that isn't in history.
     NotAniCli,
@@ -192,7 +190,7 @@ fn split_title(media_title: &str) -> Option<Result<(&str, u32), ()>> {
 
 /// Decides whether `entry` is ani-cli playback. All of these must hold: a
 /// stream URL source, a `title=` ending in ` Episode <n>`, and the rest equal
-/// to exactly one history title.
+/// to a history title (listed once or more).
 #[cfg(test)]
 pub fn claim(entry: &ScriptLogEntry, history: &History) -> Verdict {
     classify(entry, &history.title_counts())
@@ -222,11 +220,10 @@ fn classify(entry: &ScriptLogEntry, counts: &BTreeMap<&str, usize>) -> Verdict {
     };
     match counts.get(title) {
         None => Verdict::NotAniCli,
-        Some(1) => Verdict::Claimed(Claim {
+        Some(_) => Verdict::Claimed(Claim {
             title: title.to_string(),
             episode: number,
         }),
-        Some(_) => Verdict::Ambiguous(title.to_string()),
     }
 }
 
@@ -236,8 +233,6 @@ pub struct Claims<'a> {
     pub claimed: Vec<(Claim, &'a ScriptLogEntry)>,
     /// Entries skipped for a fractional episode.
     pub decimal: usize,
-    /// Titles skipped because history lists them more than once.
-    pub ambiguous: BTreeSet<String>,
 }
 
 /// Claims every entry against one history read.
@@ -251,9 +246,6 @@ pub fn claim_all<'a>(
         match classify(entry, &counts) {
             Verdict::Claimed(claim) => claims.claimed.push((claim, entry)),
             Verdict::Decimal => claims.decimal += 1,
-            Verdict::Ambiguous(title) => {
-                claims.ambiguous.insert(title);
-            }
             Verdict::NotAniCli => {}
         }
     }
@@ -553,10 +545,13 @@ mod tests {
     }
 
     #[test]
-    fn claim_reports_a_title_listed_twice_as_ambiguous() {
+    fn claim_accepts_a_title_listed_twice_in_history() {
         assert_eq!(
             claim(&stream(Some("Twin Episode 2")), &history()),
-            Verdict::Ambiguous("Twin".to_string())
+            Verdict::Claimed(Claim {
+                title: "Twin".to_string(),
+                episode: 2,
+            })
         );
     }
 
@@ -579,13 +574,12 @@ mod tests {
     }
 
     #[test]
-    fn claim_all_splits_a_scan_into_claimed_decimal_and_ambiguous() {
+    fn claim_all_splits_a_scan_into_claimed_and_decimal() {
         let entries = [
             stream(Some("Blue Lock Episode 9")),
             stream(Some("Chained Soldier Episode 4")),
             stream(Some("Blue Lock Episode 12.5")),
             stream(Some("Twin Episode 1")),
-            stream(Some("Twin Episode 2")),
             stream(Some("Elsewhere Episode 1")),
             entry_at("/a/b.mkv", None),
         ];
@@ -607,10 +601,13 @@ mod tests {
                     title: "Chained Soldier".to_string(),
                     episode: 4,
                 },
+                Claim {
+                    title: "Twin".to_string(),
+                    episode: 1,
+                },
             ]
         );
         assert_eq!(claims.decimal, 1);
-        assert_eq!(claims.ambiguous, BTreeSet::from(["Twin".to_string()]));
     }
 
     #[test]

@@ -3838,21 +3838,35 @@ mod tests {
     }
 
     #[test]
-    fn ani_cli_reading_for_an_ambiguous_or_fractional_episode_creates_nothing() {
+    fn ani_cli_reading_for_a_fractional_episode_creates_nothing() {
+        let dir = tempdir().unwrap();
+        let log = dir.path().join("mpv-log");
+        quit_at(&log, "Blue Lock Episode 12.5", 500.0, at(CUTOFF));
+        let mut state = State::default();
+
+        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
+
+        assert_eq!(state.series, Vec::new());
+    }
+
+    #[test]
+    fn ani_cli_reading_for_a_title_listed_twice_in_history_is_tracked() {
         let dir = tempdir().unwrap();
         let log = dir.path().join("mpv-log");
         quit_at(&log, "Twin Episode 2", 500.0, at(CUTOFF));
-        quit_at(&log, "Blue Lock Episode 12.5", 500.0, at(CUTOFF));
         let mut state = State::default();
 
         run_ani(
             &ani_config(),
             &mut state,
             &log,
-            &history_of(&["Twin", "Twin", "Blue Lock"]),
+            &history_of(&["Twin", "Twin"]),
         );
 
-        assert_eq!(state.series, Vec::new());
+        assert_eq!(
+            stamped(&state, 0),
+            vec![ani_record(Status::InProgress, "Twin", 500.0, 2, 0)]
+        );
     }
 
     #[test]

@@ -524,8 +524,7 @@ pub fn forget_orphans(state: &mut State, orphans: &[Orphan]) {
 // --- 1h. ani-cli source ---
 
 /// ani-cli records whose title is no longer in its history: inert until
-/// forgotten. A title listed twice is still there (just ambiguous), so it
-/// isn't stale.
+/// forgotten. A title listed twice is still there, so it isn't stale.
 pub fn find_ani_cli_orphans(state: &State, history: &History) -> Vec<Orphan> {
     state
         .series
@@ -554,8 +553,6 @@ pub struct AniCliFacts<'a> {
     pub player_env: Option<&'a str>,
     /// Log entries skipped for a fractional episode number.
     pub decimal_skipped: usize,
-    /// Titles skipped because history lists them more than once.
-    pub ambiguous: &'a [String],
     pub stale: &'a [Orphan],
 }
 
@@ -616,18 +613,6 @@ pub fn check_ani_cli(facts: &AniCliFacts) -> Section {
             ),
         ));
     }
-    match facts.ambiguous.len() {
-        0 => {}
-        1 => issues.push(CheckResult::warn(
-            "ani-cli titles",
-            "1 show listed twice in history, not tracked",
-        )),
-        n => issues.push(CheckResult::warn(
-            "ani-cli titles",
-            format!("{n} shows listed twice in history, not tracked"),
-        )),
-    }
-
     match facts.stale.len() {
         0 => {}
         1 => issues.push(
@@ -1679,7 +1664,6 @@ mod tests {
             history: Some(history),
             player_env: None,
             decimal_skipped: 0,
-            ambiguous: &[],
             stale: &[],
         }
     }
@@ -1807,18 +1791,16 @@ mod tests {
     }
 
     #[test]
-    fn ani_cli_checks_count_skipped_entries_ambiguous_titles_and_stale_records() {
+    fn ani_cli_checks_count_skipped_entries_and_stale_records() {
         let history = hist(&["Blue Lock"]);
         let gone = |name: &str| Orphan {
             root: ani_cli::ROOT.to_string(),
             name: name.to_string(),
         };
 
-        let one_ambiguous = vec!["Twin".to_string()];
         let one_stale = vec![gone("Gone Show")];
         let mut facts = healthy(&history, Path::new("/h"));
         facts.decimal_skipped = 2;
-        facts.ambiguous = &one_ambiguous;
         facts.stale = &one_stale;
         assert_eq!(
             check_ani_cli(&facts).issues,
@@ -1827,27 +1809,17 @@ mod tests {
                     "ani-cli entries",
                     "2 for fractional episodes aren't tracked"
                 ),
-                CheckResult::warn(
-                    "ani-cli titles",
-                    "1 show listed twice in history, not tracked"
-                ),
                 CheckResult::warn("ani-cli stale records", "1 show no longer in history")
                     .with_action("tsuzuki doctor --fix --forget-orphans"),
             ]
         );
 
-        let two_ambiguous = vec!["Twin".to_string(), "Other Twin".to_string()];
         let two_stale = vec![gone("Gone Show"), gone("Also Gone")];
         facts.decimal_skipped = 0;
-        facts.ambiguous = &two_ambiguous;
         facts.stale = &two_stale;
         assert_eq!(
             check_ani_cli(&facts).issues,
             vec![
-                CheckResult::warn(
-                    "ani-cli titles",
-                    "2 shows listed twice in history, not tracked"
-                ),
                 CheckResult::warn("ani-cli stale records", "2 shows no longer in history")
                     .with_action("tsuzuki doctor --fix --forget-orphans"),
             ]

@@ -712,17 +712,11 @@ fn play_ani_cli(
             ));
         }
     };
-    let before = match history.unique(name) {
-        Ok(entry) => entry.clone(),
-        Err(ani_cli::TitleProblem::Missing) => {
-            return fail(&format!("\"{name}\" is no longer in ani-cli's history"));
-        }
-        Err(ani_cli::TitleProblem::Ambiguous(count)) => {
-            return fail(&format!(
-                "\"{name}\" is in ani-cli's history {count} times, so the show can't be told"
-            ));
-        }
-    };
+    if !history.entries.iter().any(|e| e.title == name) {
+        return fail(&format!("\"{name}\" is no longer in ani-cli's history"));
+    }
+    // With several lines for the title there is no single id to compare after.
+    let before = history.unique(name).ok().cloned();
 
     println!(
         "→ {verb} \"{name}\" — {} ({})",
@@ -777,8 +771,10 @@ fn play_ani_cli(
         }
     }
 
-    let still_same_show = ani_cli::read_history(&history_path)
-        .is_ok_and(|after| ani_cli::same_show_after(&before, &after));
+    let still_same_show = before.as_ref().is_none_or(|before| {
+        ani_cli::read_history(&history_path)
+            .is_ok_and(|after| ani_cli::same_show_after(before, &after))
+    });
     if !still_same_show {
         eprintln!("⚠ ani-cli may have played a different show titled \"{name}\"");
     }
@@ -1791,7 +1787,6 @@ fn doctor_command(
             .ok()
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "fzf".to_string());
-        let ambiguous: Vec<String> = claims.ambiguous.iter().cloned().collect();
         ani_cli_section = Some(doctor::check_ani_cli(&doctor::AniCliFacts {
             command: &config.ani_cli.command,
             command_resolves: doctor::custom_command_resolves(&config.ani_cli.command),
@@ -1801,7 +1796,6 @@ fn doctor_command(
             history: history.as_ref(),
             player_env: std::env::var("ANI_CLI_PLAYER").ok().as_deref(),
             decimal_skipped: claims.decimal,
-            ambiguous: &ambiguous,
             // A forget run reports what it removes instead.
             stale: if forget_orphans { &[] } else { &stale },
         }));

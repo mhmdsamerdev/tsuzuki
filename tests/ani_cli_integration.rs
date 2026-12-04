@@ -468,16 +468,12 @@ mod resume {
     }
 
     #[test]
-    fn resume_refuses_without_running_ani_cli_when_history_is_missing_or_ambiguous() {
+    fn resume_refuses_without_running_ani_cli_when_history_is_missing_or_lacks_the_title() {
         for (history, expected) in [
             (None, "could not read ani-cli history"),
             (
                 Some("1\ta-1\tOther\n"),
                 "\"Blue Lock\" is no longer in ani-cli's history",
-            ),
-            (
-                Some("9\ta-1\tBlue Lock\n1\tb-2\tBlue Lock\n"),
-                "\"Blue Lock\" is in ani-cli's history 2 times",
             ),
         ] {
             let home_dir = tempfile::tempdir().unwrap();
@@ -503,6 +499,30 @@ mod resume {
             );
             assert_eq!(ran(home), None, "ani-cli must not run: {expected}");
         }
+    }
+
+    #[test]
+    fn resume_runs_ani_cli_when_the_title_is_listed_twice_in_history() {
+        let home_dir = tempfile::tempdir().unwrap();
+        let home = home_dir.path();
+        let fake = fake_ani_cli(home, 0, "");
+        write_config(home, &fake, "", "");
+        watch(home, "quit", 300.0);
+        assert!(run(home, &["status"]).status.success());
+        fs::write(
+            home.join(".local/state/ani-cli/ani-hsts"),
+            "9\ta-1\tBlue Lock\n1\tb-2\tBlue Lock\n",
+        )
+        .unwrap();
+
+        let output = resume(home);
+
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(ran(home).is_some());
     }
 
     #[test]

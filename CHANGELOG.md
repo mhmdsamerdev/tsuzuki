@@ -4,6 +4,7 @@ All notable changes to Tsuzuki are documented here.
 
 ## [Unreleased]
 
+- ani-cli shows listed more than once in its history (e.g. after an ani-cli update) are tracked and resume normally.
 - `doctor` groups its report into mpv, Library, ani-cli and MyAnimeList, shows only what needs attention, and counts stale records instead of listing them.
 - `doctor` shows ani-cli as "ready" instead of a history count, puts a missing ani-cli or menu first, and names other mpv installs only when mpv wasn't pinned.
 
