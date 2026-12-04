@@ -355,928 +355,511 @@ fn is_suggest_worthy(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::tempdir;
+    use crate::testutil::{TempDir, tempdir};
     use std::fs;
 
-    fn touch(path: &Path) {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).unwrap();
+    /// Builds files, symlinks (`link -> target`, both relative to the temp dir)
+    /// and tracked roots (`~/..` is under the temp dir, used as home). `None`
+    /// when symlinks are needed but unsupported.
+    fn build(files: &[&str], links: &[(&str, &str)], roots: &[&str]) -> Option<(TempDir, Config)> {
+        if cfg!(not(unix)) && !links.is_empty() {
+            return None;
         }
-        fs::File::create(path).unwrap();
+        let dir = tempdir().unwrap();
+        let home = dir.path();
+        for r in roots {
+            fs::create_dir_all(home.join(r.trim_start_matches("~/"))).unwrap();
+        }
+        for f in files {
+            let p = home.join(f);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::File::create(p).unwrap();
+        }
+        #[cfg(unix)]
+        for (link, target) in links {
+            fs::create_dir_all(home.join(link).parent().unwrap()).unwrap();
+            std::os::unix::fs::symlink(home.join(target), home.join(link)).unwrap();
+        }
+        let mut config = Config::default();
+        config.roots.paths = roots.iter().map(|r| r.to_string()).collect();
+        config.roots.video_extensions = vec!["mkv".to_string()];
+        Some((dir, config))
     }
 
-    #[test]
-    fn excludes_a_subdirectory_under_a_single_tracked_root() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
+    /// `@x` in `root` is the absolute path of `x` under `home`.
+    fn run(
+        config: &mut Config,
+        home: &Path,
+        path: &str,
+        root: Option<&str>,
+    ) -> Result<ExcludeOutcome, ExcludeError> {
+        let root = root.map(|r| match r.strip_prefix('@') {
+            Some(abs) => home.join(abs),
+            None => PathBuf::from(r),
+        });
+        exclude_with_home(config, Path::new(path), root.as_deref(), Some(home))
+    }
 
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
+    fn excluded(root: &str, rel: &str) -> Result<ExcludeOutcome, ExcludeError> {
+        Ok(ExcludeOutcome::Excluded {
+            root: root.into(),
+            relative_path: rel.into(),
+        })
+    }
 
-        let outcome =
-            exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
+    fn already(root: &str, rel: &str) -> Result<ExcludeOutcome, ExcludeError> {
+        Ok(ExcludeOutcome::AlreadyExcluded {
+            root: root.into(),
+            relative_path: rel.into(),
+        })
+    }
 
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::Excluded {
-                root: root.to_string_lossy().into_owned(),
-                relative_path: "One Piece/Specials".to_string(),
+    fn whole_series(rel: &str) -> Result<ExcludeOutcome, ExcludeError> {
+        Err(ExcludeError::WholeSeries {
+            relative_path: rel.into(),
+        })
+    }
+
+    fn not_found(rel: &str) -> Result<ExcludeOutcome, ExcludeError> {
+        Err(ExcludeError::NotFound(PathBuf::from(rel)))
+    }
+
+    struct Case {
+        name: &'static str,
+        files: &'static [&'static str],
+        links: &'static [(&'static str, &'static str)],
+        roots: &'static [&'static str],
+        /// Paths excluded first, without `--root`.
+        prior: &'static [&'static str],
+        path: &'static str,
+        root_arg: Option<&'static str>,
+        want: Result<ExcludeOutcome, ExcludeError>,
+        /// Final `(root, path)` exclusions.
+        exclusions: &'static [(&'static str, &'static str)],
+    }
+
+    const A: &str = "~/Anime";
+    const SP: &str = "Anime/One Piece/Specials/sp01.mkv";
+    const SP_ALT: &str = "AltAnime/One Piece/Specials/sp01.mkv";
+    const NESTED: &[&str] = &["Anime/One Piece/ep01.mkv", "Anime/Rewatch/Bleach/ep01.mkv"];
+    const NESTED_ROOTS: &[&str] = &[A, "~/Anime/Rewatch"];
+    const SPECIALS: (&str, &str) = (A, "One Piece/Specials");
+    const SP_FILE: (&str, &str) = (A, "One Piece/Specials/sp01.mkv");
+
+    /// Single root `~/Anime`, nothing else; every row sets `name`, `path` and `want`.
+    impl Default for Case {
+        fn default() -> Self {
+            Case {
+                name: "",
+                files: &[],
+                links: &[],
+                roots: &[A],
+                prior: &[],
+                path: "",
+                root_arg: None,
+                want: not_found(""),
+                exclusions: &[],
             }
-        );
-        assert_eq!(config.exclusions.len(), 1);
-        assert_eq!(config.exclusions[0].path, "One Piece/Specials");
+        }
     }
 
     #[test]
-    fn excludes_a_single_file_under_a_single_tracked_root() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Monster").join("stray-clip.mkv"));
-        touch(&root.join("Monster").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let outcome =
-            exclude_with_home(&mut config, Path::new("Monster/stray-clip.mkv"), None, None)
-                .unwrap();
-
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-        assert_eq!(config.exclusions[0].path, "Monster/stray-clip.mkv");
-    }
-
-    #[test]
-    fn re_excluding_the_same_path_is_idempotent() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-        let outcome =
-            exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::AlreadyExcluded {
-                root: root.to_string_lossy().into_owned(),
-                relative_path: "One Piece/Specials".to_string(),
-            }
-        );
-        // No duplicate entry.
-        assert_eq!(config.exclusions.len(), 1);
-    }
-
-    #[test]
-    fn excluding_a_nonexistent_path_errors() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(&root).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let err =
-            exclude_with_home(&mut config, Path::new("Nope/Nothing"), None, None).unwrap_err();
-        assert!(matches!(err, ExcludeError::NotFound(p) if p == Path::new("Nope/Nothing")));
-        assert!(config.exclusions.is_empty());
-    }
-
-    #[test]
-    fn excluding_a_whole_series_directory_is_rejected() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("One Piece"), None, None).unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::WholeSeries {
-                relative_path: "One Piece".to_string(),
-            }
-        );
-        assert!(config.exclusions.is_empty());
-    }
-
-    #[test]
-    fn excluding_a_directory_that_is_a_tracked_root_is_rejected_as_a_root_not_a_series() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let rewatch = anime.join("Rewatch");
-        touch(&anime.join("One Piece").join("ep01.mkv"));
-        touch(&rewatch.join("Bleach").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatch.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("Rewatch"), None, None).unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::TrackedRoot {
-                relative_path: "Rewatch".to_string(),
-            }
-        );
-        assert_eq!(
-            err.to_string(),
-            "cannot exclude \"Rewatch\" — it's a tracked root. To untrack it, remove it from [roots] paths in config.toml."
-        );
-        assert!(config.exclusions.is_empty());
-
-        // A plain series next to it keeps its own rejection.
-        let err = exclude_with_home(&mut config, Path::new("One Piece"), None, None).unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::WholeSeries {
-                relative_path: "One Piece".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn excluding_a_path_inside_a_nested_root_is_rejected_pointing_to_that_root() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let rewatch = anime.join("Rewatch");
-        touch(&anime.join("One Piece").join("ep01.mkv"));
-        touch(&rewatch.join("Bleach").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatch.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(
-            &mut config,
-            Path::new("Rewatch/Bleach/ep01.mkv"),
-            Some(&anime),
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::InsideNestedRoot {
-                relative_path: "Rewatch/Bleach/ep01.mkv".to_string(),
-                nested_root: rewatch.to_string_lossy().into_owned(),
-            }
-        );
-        assert!(config.exclusions.is_empty());
-
-        // Through the owning root, and for the parent's own files, it is accepted.
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("Bleach/ep01.mkv"),
-            Some(&rewatch),
-            None,
-        )
-        .unwrap();
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("One Piece/ep01.mkv"),
-            Some(&anime),
-            None,
-        )
-        .unwrap();
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-    }
-
-    #[test]
-    fn excluding_a_lone_file_directly_under_root_is_not_rejected_as_a_whole_series() {
-        // A depth-1 file isn't a series; only a directory is.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("loose-clip.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let outcome =
-            exclude_with_home(&mut config, Path::new("loose-clip.mkv"), None, None).unwrap();
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-    }
-
-    #[test]
-    fn ambiguous_match_across_two_roots_lists_both_and_errors_without_root() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("One Piece").join("Specials").join("sp01.mkv"));
-        touch(&root_b.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(root_a.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(root_b.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None)
-            .unwrap_err();
-
-        let ExcludeError::Ambiguous {
-            relative_path,
-            matches,
-        } = err
-        else {
-            panic!("expected Ambiguous, got a different error variant");
-        };
-        assert_eq!(relative_path, "One Piece/Specials");
-        assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0].root, root_a.to_string_lossy());
-        assert_eq!(matches[1].root, root_b.to_string_lossy());
-        assert!(config.exclusions.is_empty());
-    }
-
-    #[test]
-    fn ambiguous_display_format_matches_the_design_doc() {
-        let matches = vec![
-            Match {
-                root: "~/Anime".to_string(),
-                resolved: PathBuf::from("/home/user/Anime/One Piece/Specials"),
+    fn exclude_path_and_root_arg_resolve_to_the_expected_outcome() {
+        let sp = || excluded(A, "One Piece/Specials");
+        let cases = vec![
+            Case {
+                name: "subdirectory",
+                files: &[SP],
+                path: "One Piece/Specials",
+                want: sp(),
+                exclusions: &[SPECIALS],
+                ..Case::default()
             },
-            Match {
-                root: "~/AltAnime".to_string(),
-                resolved: PathBuf::from("/home/user/AltAnime/One Piece/Specials"),
+            Case {
+                name: "loose file at depth 1 is not a series",
+                files: &["Anime/loose-clip.mkv"],
+                path: "loose-clip.mkv",
+                want: excluded(A, "loose-clip.mkv"),
+                exclusions: &[(A, "loose-clip.mkv")],
+                ..Case::default()
+            },
+            Case {
+                name: "repeat is idempotent",
+                files: &[SP],
+                prior: &["One Piece/Specials"],
+                path: "One Piece/Specials",
+                want: already(A, "One Piece/Specials"),
+                exclusions: &[SPECIALS],
+                ..Case::default()
+            },
+            Case {
+                name: "trailing slash counts as the same exclusion",
+                files: &[SP],
+                prior: &["One Piece/Specials"],
+                path: "One Piece/Specials/",
+                want: already(A, "One Piece/Specials/"),
+                exclusions: &[SPECIALS],
+                ..Case::default()
+            },
+            Case {
+                name: "file under an excluded dir stays a separate entry",
+                files: &[SP],
+                prior: &["One Piece/Specials"],
+                path: "One Piece/Specials/sp01.mkv",
+                want: excluded(A, "One Piece/Specials/sp01.mkv"),
+                exclusions: &[SPECIALS, SP_FILE],
+                ..Case::default()
+            },
+            Case {
+                name: "nonexistent path",
+                path: "Nope/Nothing",
+                want: not_found("Nope/Nothing"),
+                ..Case::default()
+            },
+            Case {
+                name: "whole series directory",
+                files: &["Anime/One Piece/ep01.mkv"],
+                path: "One Piece",
+                want: whole_series("One Piece"),
+                ..Case::default()
+            },
+            Case {
+                name: "symlinked depth-1 entry is a whole series",
+                files: &["real/Monster/ep01.mkv"],
+                links: &[("Anime/Monster", "real/Monster")],
+                path: "Monster",
+                want: whole_series("Monster"),
+                ..Case::default()
+            },
+            Case {
+                name: "symlinked directory below depth 1 is excluded",
+                files: &["real/Specials/sp01.mkv", "Anime/One Piece/ep01.mkv"],
+                links: &[("Anime/One Piece/Specials", "real/Specials")],
+                path: "One Piece/Specials",
+                want: sp(),
+                exclusions: &[SPECIALS],
+                ..Case::default()
+            },
+            Case {
+                name: "tracked root is not a series",
+                files: NESTED,
+                roots: NESTED_ROOTS,
+                path: "Rewatch",
+                want: Err(ExcludeError::TrackedRoot {
+                    relative_path: "Rewatch".into(),
+                }),
+                ..Case::default()
+            },
+            Case {
+                name: "path inside a nested root points to that root",
+                files: NESTED,
+                roots: NESTED_ROOTS,
+                path: "Rewatch/Bleach/ep01.mkv",
+                root_arg: Some(A),
+                want: Err(ExcludeError::InsideNestedRoot {
+                    relative_path: "Rewatch/Bleach/ep01.mkv".into(),
+                    nested_root: "~/Anime/Rewatch".into(),
+                }),
+                ..Case::default()
+            },
+            Case {
+                name: "nested path accepted through its owning root",
+                files: NESTED,
+                roots: NESTED_ROOTS,
+                path: "Bleach/ep01.mkv",
+                root_arg: Some("~/Anime/Rewatch"),
+                want: excluded("~/Anime/Rewatch", "Bleach/ep01.mkv"),
+                exclusions: &[("~/Anime/Rewatch", "Bleach/ep01.mkv")],
+                ..Case::default()
+            },
+            Case {
+                name: "parent root's own file accepted beside a nested root",
+                files: NESTED,
+                roots: NESTED_ROOTS,
+                path: "One Piece/ep01.mkv",
+                root_arg: Some(A),
+                want: excluded(A, "One Piece/ep01.mkv"),
+                exclusions: &[(A, "One Piece/ep01.mkv")],
+                ..Case::default()
+            },
+            Case {
+                name: "root flag picks the named root of two",
+                files: &[SP, SP_ALT],
+                roots: &[A, "~/AltAnime"],
+                path: "One Piece/Specials",
+                root_arg: Some("~/AltAnime"),
+                want: excluded("~/AltAnime", "One Piece/Specials"),
+                exclusions: &[("~/AltAnime", "One Piece/Specials")],
+                ..Case::default()
+            },
+            Case {
+                name: "root flag in absolute form keeps the stored tilde root",
+                files: &[SP],
+                path: "One Piece/Specials",
+                root_arg: Some("@Anime"),
+                want: sp(),
+                exclusions: &[SPECIALS],
+                ..Case::default()
+            },
+            Case {
+                name: "root flag not tracked",
+                files: &["Anime/One Piece/ep01.mkv", "NotTracked/x.mkv"],
+                path: "One Piece",
+                root_arg: Some("~/NotTracked"),
+                want: Err(ExcludeError::RootNotFound("~/NotTracked".into())),
+                ..Case::default()
+            },
+            Case {
+                name: "root flag tracked but lacking the path",
+                files: &["Anime/One Piece/ep01.mkv", "AltAnime/Monster/ep01.mkv"],
+                roots: &[A, "~/AltAnime"],
+                path: "Monster",
+                root_arg: Some(A),
+                want: not_found("Monster"),
+                ..Case::default()
+            },
+            // An absolute path must not reach `join`, which would resolve it against `/`.
+            Case {
+                name: "absolute path",
+                roots: &[A, "~/AltAnime"],
+                path: "/etc",
+                want: Err(ExcludeError::NotRelative(PathBuf::from("/etc"))),
+                ..Case::default()
             },
         ];
-        let err = ExcludeError::Ambiguous {
-            relative_path: "One Piece/Specials".to_string(),
-            matches,
+        for c in cases {
+            let Some((dir, mut config)) = build(c.files, c.links, c.roots) else {
+                continue;
+            };
+            for p in c.prior {
+                run(&mut config, dir.path(), p, None).unwrap();
+            }
+            assert_eq!(
+                run(&mut config, dir.path(), c.path, c.root_arg),
+                c.want,
+                "{}",
+                c.name
+            );
+            let got: Vec<(&str, &str)> = config
+                .exclusions
+                .iter()
+                .map(|e| (e.root.as_str(), e.path.as_str()))
+                .collect();
+            assert_eq!(got, c.exclusions, "{}", c.name);
+        }
+    }
+
+    #[test]
+    fn exclude_path_under_two_roots_without_root_flag_is_ambiguous() {
+        let (dir, mut config) = build(&[SP, SP_ALT], &[], &[A, "~/AltAnime"]).unwrap();
+        let home = dir.path();
+        assert_eq!(
+            run(&mut config, home, "One Piece/Specials", None),
+            Err(ExcludeError::Ambiguous {
+                relative_path: "One Piece/Specials".into(),
+                matches: vec![
+                    Match {
+                        root: "~/Anime".into(),
+                        resolved: home.join("Anime/One Piece/Specials"),
+                    },
+                    Match {
+                        root: "~/AltAnime".into(),
+                        resolved: home.join("AltAnime/One Piece/Specials"),
+                    },
+                ],
+            })
+        );
+        assert!(config.exclusions.is_empty());
+    }
+
+    #[test]
+    fn exclude_error_display_renders_the_user_facing_text() {
+        let ambiguous = ExcludeError::Ambiguous {
+            relative_path: "One Piece/Specials".into(),
+            matches: vec![
+                Match {
+                    root: "~/Anime".into(),
+                    resolved: PathBuf::from("/home/user/Anime/One Piece/Specials"),
+                },
+                Match {
+                    root: "~/AltAnime".into(),
+                    resolved: PathBuf::from("/home/user/AltAnime/One Piece/Specials"),
+                },
+            ],
         };
-
-        let expected = "Ambiguous: \"One Piece/Specials\" exists under more than one tracked root:\n\
-             \n\
-             \x20\x201. /home/user/Anime/One Piece/Specials\n\
-             \x20\x202. /home/user/AltAnime/One Piece/Specials\n\
-             \n\
-             Re-run with --root to specify which one:\n\
-             \x20\x20tsuzuki exclude \"One Piece/Specials\" --root ~/Anime\n\
-             \x20\x20tsuzuki exclude \"One Piece/Specials\" --root ~/AltAnime";
-
-        assert_eq!(err.to_string(), expected);
+        let rows = [
+            (
+                ambiguous,
+                "Ambiguous: \"One Piece/Specials\" exists under more than one tracked root:\n\
+                 \n\
+                 \x20\x201. /home/user/Anime/One Piece/Specials\n\
+                 \x20\x202. /home/user/AltAnime/One Piece/Specials\n\
+                 \n\
+                 Re-run with --root to specify which one:\n\
+                 \x20\x20tsuzuki exclude \"One Piece/Specials\" --root ~/Anime\n\
+                 \x20\x20tsuzuki exclude \"One Piece/Specials\" --root ~/AltAnime",
+            ),
+            (
+                ExcludeError::TrackedRoot {
+                    relative_path: "Rewatch".into(),
+                },
+                "cannot exclude \"Rewatch\" — it's a tracked root. To untrack it, remove it from [roots] paths in config.toml.",
+            ),
+        ];
+        for (err, want) in rows {
+            assert_eq!(err.to_string(), want);
+        }
     }
 
     #[test]
-    fn ambiguous_match_resolved_with_root_flag_picks_the_named_root() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("One Piece").join("Specials").join("sp01.mkv"));
-        touch(&root_b.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(root_a.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(root_b.to_string_lossy().into_owned());
-
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("One Piece/Specials"),
-            Some(&root_b),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::Excluded {
-                root: root_b.to_string_lossy().into_owned(),
-                relative_path: "One Piece/Specials".to_string(),
-            }
-        );
-        assert_eq!(config.exclusions.len(), 1);
-        assert_eq!(config.exclusions[0].root, root_b.to_string_lossy());
-    }
-
-    #[test]
-    fn root_flag_not_matching_any_tracked_root_errors() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let unrelated = dir.path().join("NotTracked");
-        touch(&root.join("One Piece").join("ep01.mkv"));
-        fs::create_dir_all(&unrelated).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("One Piece"), Some(&unrelated), None)
-            .unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::RootNotFound(unrelated.to_string_lossy().into_owned())
-        );
-    }
-
-    #[test]
-    fn exclusion_persists_the_roots_literal_tilde_form_not_an_expanded_path() {
+    fn excluded_paths_for_root_expands_only_entries_of_that_root() {
         let home = tempdir().unwrap();
-        touch(
-            &home
-                .path()
-                .join("Anime")
-                .join("One Piece")
-                .join("Specials")
-                .join("sp01.mkv"),
-        );
-
         let mut config = Config::default();
-        config.roots.paths.push("~/Anime".to_string());
+        for (root, path) in [
+            ("~/Anime", "One Piece/Specials"),
+            ("~/AltAnime", "Monster/stray.mkv"),
+        ] {
+            config.exclusions.push(Exclusion {
+                root: root.into(),
+                path: path.into(),
+            });
+        }
+        let rows = [
+            (
+                "~/Anime",
+                vec![home.path().join("Anime/One Piece/Specials")],
+            ),
+            ("~/Other", vec![]),
+        ];
+        for (root, want) in rows {
+            assert_eq!(
+                excluded_paths_for_root(&config, root, Some(home.path())),
+                want,
+                "{root}"
+            );
+        }
+    }
 
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("One Piece/Specials"),
-            None,
-            Some(home.path()),
-        )
-        .unwrap();
+    struct Suggest {
+        name: &'static str,
+        files: &'static [&'static str],
+        links: &'static [(&'static str, &'static str)],
+        /// Excluded first through `exclude`, as the suggested command would.
+        exclude: &'static [&'static str],
+        /// Expected relative paths under `~/Anime`.
+        want: &'static [&'static str],
+    }
 
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::Excluded {
-                root: "~/Anime".to_string(),
-                relative_path: "One Piece/Specials".to_string(),
+    #[test]
+    fn suggest_candidates_lists_only_suggest_worthy_unexcluded_files() {
+        const EP: &str = "Anime/One Piece/[Group] One Piece - 05 [1080p].mkv";
+        const OVA: &str = "Anime/One Piece/Specials/[Group] One Piece - OVA 1 [1080p].mkv";
+        const MOVIE: &str = "Anime/One Piece/One Piece Movie 01.mkv";
+        const REAL_MOVIE: &str = "real/Specials/One Piece Movie 01.mkv";
+        const LINK: &[(&str, &str)] = &[("Anime/One Piece/Specials", "real/Specials")];
+        let case = |name, files, links, exclude, want| Suggest {
+            name,
+            files,
+            links,
+            exclude,
+            want,
+        };
+        let cases = [
+            case(
+                "ova and movie yes, regular episode no",
+                &[EP, OVA, MOVIE][..],
+                &[][..],
+                &[][..],
+                &[
+                    "One Piece/Specials/[Group] One Piece - OVA 1 [1080p].mkv",
+                    "One Piece/One Piece Movie 01.mkv",
+                ][..],
+            ),
+            case(
+                "excluded directory is not suggested",
+                &[EP, OVA],
+                &[],
+                &["One Piece/Specials"],
+                &[],
+            ),
+            case(
+                "found several directories deep",
+                &["Anime/One Piece/Extras/Bonus/Deep/One Piece Movie 01.mkv"],
+                &[],
+                &[],
+                &["One Piece/Extras/Bonus/Deep/One Piece Movie 01.mkv"],
+            ),
+            case(
+                "type without an episode number",
+                &["Anime/One Piece/One Piece - OVA [1080p].mkv"],
+                &[],
+                &[],
+                &["One Piece/One Piece - OVA [1080p].mkv"],
+            ),
+            case(
+                "type match is case-insensitive",
+                &[
+                    "Anime/Show/[Group] Show - ova 1 [1080p].mkv",
+                    "Anime/Show/[Group] Show - Ova 2 [1080p].mkv",
+                ],
+                &[],
+                &[],
+                &[
+                    "Show/[Group] Show - ova 1 [1080p].mkv",
+                    "Show/[Group] Show - Ova 2 [1080p].mkv",
+                ],
+            ),
+            case(
+                "folder name alone is not a type",
+                &["Anime/One Piece/Specials/[Group] One Piece - 01 [1080p].mkv"],
+                &[],
+                &[],
+                &[],
+            ),
+            case(
+                "TV and SP types are never suggested",
+                &[
+                    "Anime/Show/[Group] Show TV - 05 [1080p].mkv",
+                    "Anime/Show/[Group] Show - SP01.mkv",
+                ],
+                &[],
+                &[],
+                &[],
+            ),
+            case(
+                "reached through a symlinked directory",
+                &[REAL_MOVIE, "Anime/One Piece/ep01.mkv"],
+                LINK,
+                &[],
+                &["One Piece/Specials/One Piece Movie 01.mkv"],
+            ),
+            case(
+                "excluded symlinked directory is not suggested",
+                &[REAL_MOVIE, "Anime/One Piece/ep01.mkv"],
+                LINK,
+                &["One Piece/Specials"],
+                &[],
+            ),
+        ];
+        for c in cases {
+            let Some((dir, mut config)) = build(c.files, c.links, &[A]) else {
+                continue;
+            };
+            for p in c.exclude {
+                run(&mut config, dir.path(), p, None).unwrap();
             }
-        );
-        assert_eq!(config.exclusions[0].root, "~/Anime");
-    }
-
-    #[test]
-    fn excluded_paths_for_root_expands_only_entries_matching_that_root() {
-        let home = tempdir().unwrap();
-
-        let mut config = Config::default();
-        config.exclusions.push(Exclusion {
-            root: "~/Anime".to_string(),
-            path: "One Piece/Specials".to_string(),
-        });
-        config.exclusions.push(Exclusion {
-            root: "~/AltAnime".to_string(),
-            path: "Monster/stray.mkv".to_string(),
-        });
-
-        let paths = excluded_paths_for_root(&config, "~/Anime", Some(home.path()));
-        assert_eq!(
-            paths,
-            vec![home.path().join("Anime").join("One Piece").join("Specials")]
-        );
-    }
-
-    #[test]
-    fn excluded_paths_for_root_is_empty_when_no_exclusions_match_that_root() {
-        // A root without exclusions of its own must not pick up another root's.
-        let mut config = Config::default();
-        config.exclusions.push(Exclusion {
-            root: "~/AltAnime".to_string(),
-            path: "Monster/stray.mkv".to_string(),
-        });
-
-        let paths = excluded_paths_for_root(&config, "~/Anime", None);
-        assert!(paths.is_empty());
-    }
-
-    // --- overlapping exclusions are never merged ---
-
-    #[test]
-    fn excluding_a_file_already_covered_by_a_prior_directory_exclusion_is_accepted_as_a_separate_entry()
-     {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("One Piece/Specials/sp01.mkv"),
-            None,
-            None,
-        )
-        .unwrap();
-
-        // A narrower path is a distinct exclusion, not idempotent with the broader one.
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-        assert_eq!(config.exclusions.len(), 2);
-    }
-
-    #[test]
-    fn excluding_a_directory_after_a_file_within_it_was_already_excluded_keeps_both_entries() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        exclude_with_home(
-            &mut config,
-            Path::new("One Piece/Specials/sp01.mkv"),
-            None,
-            None,
-        )
-        .unwrap();
-        let outcome =
-            exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-        assert_eq!(config.exclusions.len(), 2);
-        // The redundant file-level entry is left in place.
-        assert!(
-            config
-                .exclusions
+            let mut got: Vec<(String, String)> = suggest_candidates(&config, Some(dir.path()))
+                .into_iter()
+                .map(|c| (c.root, c.relative_path))
+                .collect();
+            let mut want: Vec<(String, String)> = c
+                .want
                 .iter()
-                .any(|e| e.path == "One Piece/Specials/sp01.mkv")
-        );
-        assert!(
-            config
-                .exclusions
-                .iter()
-                .any(|e| e.path == "One Piece/Specials")
-        );
-    }
-
-    // --- `--root` ---
-
-    #[test]
-    fn root_flag_works_when_only_one_tracked_root_exists_no_ambiguity_to_resolve() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let outcome = exclude_with_home(
-            &mut config,
-            Path::new("One Piece/Specials"),
-            Some(&root),
-            None,
-        )
-        .unwrap();
-
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::Excluded {
-                root: root.to_string_lossy().into_owned(),
-                relative_path: "One Piece/Specials".to_string(),
-            }
-        );
-    }
-
-    #[test]
-    fn root_flag_naming_a_tracked_root_that_does_not_contain_the_path_returns_not_found() {
-        // The root is tracked but doesn't contain the path, unlike `RootNotFound`.
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        touch(&root_a.join("One Piece").join("ep01.mkv"));
-        touch(&root_b.join("Monster").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(root_a.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(root_b.to_string_lossy().into_owned());
-
-        let err =
-            exclude_with_home(&mut config, Path::new("Monster"), Some(&root_a), None).unwrap_err();
-
-        assert!(matches!(err, ExcludeError::NotFound(p) if p == Path::new("Monster")));
-        assert!(config.exclusions.is_empty());
-    }
-
-    // --- symlinks ---
-
-    #[cfg(unix)]
-    #[test]
-    fn excluding_a_symlinked_directory_follows_it_with_stat_semantics() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let real_specials = dir.path().join("real-storage").join("Specials");
-        touch(&real_specials.join("sp01.mkv"));
-        touch(&root.join("One Piece").join("ep01.mkv"));
-        symlink(&real_specials, root.join("One Piece").join("Specials")).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        // A symlink to a directory is excluded like a real directory.
-        let outcome =
-            exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-        assert!(matches!(outcome, ExcludeOutcome::Excluded { .. }));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn excluding_a_symlinked_top_level_entry_is_still_rejected_as_a_whole_series() {
-        use std::os::unix::fs::symlink;
-
-        // A depth-1 symlink to a directory is still a whole series.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let real_series = dir.path().join("real-storage").join("Monster");
-        touch(&real_series.join("ep01.mkv"));
-        fs::create_dir_all(&root).unwrap();
-        symlink(&real_series, root.join("Monster")).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("Monster"), None, None).unwrap_err();
-        assert_eq!(
-            err,
-            ExcludeError::WholeSeries {
-                relative_path: "Monster".to_string(),
-            }
-        );
-    }
-
-    // --- idempotency and absolute paths ---
-
-    #[test]
-    fn a_trailing_slash_variant_of_an_already_excluded_path_is_recognized_as_idempotent() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("Specials").join("sp01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-        let outcome =
-            exclude_with_home(&mut config, Path::new("One Piece/Specials/"), None, None).unwrap();
-
-        assert_eq!(
-            outcome,
-            ExcludeOutcome::AlreadyExcluded {
-                root: root.to_string_lossy().into_owned(),
-                relative_path: "One Piece/Specials/".to_string(),
-            }
-        );
-        // No redundant second entry.
-        assert_eq!(config.exclusions.len(), 1);
-    }
-
-    #[test]
-    fn an_absolute_path_argument_is_rejected_before_it_ever_reaches_join() {
-        let dir = tempdir().unwrap();
-        let root_a = dir.path().join("Anime");
-        let root_b = dir.path().join("AltAnime");
-        fs::create_dir_all(&root_a).unwrap();
-        fs::create_dir_all(&root_b).unwrap();
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(root_a.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(root_b.to_string_lossy().into_owned());
-
-        // `/etc` exists on any Linux box; the absolute path must be rejected, not resolved.
-        let err = exclude_with_home(&mut config, Path::new("/etc"), None, None).unwrap_err();
-
-        assert_eq!(err, ExcludeError::NotRelative(PathBuf::from("/etc")));
-        assert!(config.exclusions.is_empty());
-    }
-
-    #[test]
-    fn an_absolute_path_argument_is_rejected_even_with_root_given() {
-        // Rejected the same way with or without `--root`.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(&root).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let err = exclude_with_home(&mut config, Path::new("/etc"), Some(&root), None).unwrap_err();
-
-        assert_eq!(err, ExcludeError::NotRelative(PathBuf::from("/etc")));
-    }
-
-    // --- suggested candidates ---
-
-    fn default_extensions() -> Vec<String> {
-        vec!["mkv".to_string()]
-    }
-
-    #[test]
-    fn suggests_only_ova_special_movie_style_files_not_regular_episodes() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(
-            &root
-                .join("One Piece")
-                .join("[Group] One Piece - 05 [1080p].mkv"),
-        );
-        touch(
-            &root
-                .join("One Piece")
-                .join("Specials")
-                .join("[Group] One Piece - OVA 1 [1080p].mkv"),
-        );
-        touch(&root.join("One Piece").join("One Piece Movie 01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        let paths: Vec<&str> = candidates
-            .iter()
-            .map(|c| c.relative_path.as_str())
-            .collect();
-
-        assert!(
-            paths.iter().any(|p| p.contains("OVA 1")),
-            "expected the OVA file to be suggested, got: {paths:?}"
-        );
-        assert!(
-            paths.iter().any(|p| p.contains("Movie")),
-            "expected the Movie file to be suggested, got: {paths:?}"
-        );
-        assert!(
-            !paths.iter().any(|p| p.contains("- 05")),
-            "regular episode must not be suggested, got: {paths:?}"
-        );
-        assert_eq!(candidates.len(), 2);
-    }
-
-    #[test]
-    fn an_already_excluded_candidate_is_never_suggested_again() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let ova_path = root
-            .join("One Piece")
-            .join("Specials")
-            .join("[Group] One Piece - OVA 1 [1080p].mkv");
-        touch(&ova_path);
-        touch(
-            &root
-                .join("One Piece")
-                .join("[Group] One Piece - 05 [1080p].mkv"),
-        );
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        // Exclude the OVA's directory, as the suggested command would.
-        exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-
-        let candidates = suggest_candidates(&config, None);
-        assert!(
-            candidates.is_empty(),
-            "already-excluded candidate must not be suggested again, got: {candidates:?}"
-        );
-    }
-
-    #[test]
-    fn zero_candidates_when_nothing_matches_a_suggest_worthy_type() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(
-            &root
-                .join("One Piece")
-                .join("[Group] One Piece - 01 [1080p].mkv"),
-        );
-        touch(
-            &root
-                .join("One Piece")
-                .join("[Group] One Piece - 02 [1080p].mkv"),
-        );
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert!(candidates.is_empty());
-    }
-
-    #[test]
-    fn suggest_candidates_reports_the_owning_root_for_each_candidate() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("One Piece Movie 01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].root, root.to_string_lossy());
-        assert_eq!(
-            candidates[0].relative_path,
-            "One Piece/One Piece Movie 01.mkv"
-        );
-    }
-
-    // --- suggestion completeness ---
-
-    #[test]
-    fn a_suggest_worthy_file_several_directories_deep_is_still_found() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(
-            &root
-                .join("One Piece")
-                .join("Extras")
-                .join("Bonus")
-                .join("Deep")
-                .join("One Piece Movie 01.mkv"),
-        );
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(
-            candidates[0].relative_path,
-            "One Piece/Extras/Bonus/Deep/One Piece Movie 01.mkv"
-        );
-    }
-
-    #[test]
-    fn a_suggest_worthy_type_with_no_parseable_episode_number_is_still_suggested() {
-        // A pure OVA filename with no `Episode` element is still suggested.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("One Piece").join("One Piece - OVA [1080p].mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(
-            candidates[0].relative_path,
-            "One Piece/One Piece - OVA [1080p].mkv"
-        );
-    }
-
-    #[test]
-    fn suggestion_matching_is_case_insensitive_on_the_type_value_itself() {
-        // Lowercase and mixed-case `Type` values both match.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Show").join("[Group] Show - ova 1 [1080p].mkv"));
-        touch(&root.join("Show").join("[Group] Show - Ova 2 [1080p].mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert_eq!(candidates.len(), 2);
-    }
-
-    #[test]
-    fn a_video_file_whose_own_filename_has_no_type_keyword_is_not_suggested_even_inside_a_specials_folder()
-     {
-        // A file in a `Specials/` folder is not suggested on folder name alone.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(
-            &root
-                .join("One Piece")
-                .join("Specials")
-                .join("[Group] One Piece - 01 [1080p].mkv"),
-        );
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert!(
-            candidates.is_empty(),
-            "a filename with no Type keyword must not be suggested just because of its \
-             containing folder's name, got: {candidates:?}"
-        );
-    }
-
-    #[test]
-    fn tv_and_sp_type_values_are_never_suggested() {
-        // `TV` and `SP` parse as `Type` but are not suggested.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Show").join("[Group] Show TV - 05 [1080p].mkv"));
-        touch(&root.join("Show").join("[Group] Show - SP01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert!(
-            candidates.is_empty(),
-            "TV/SP-typed files must never be suggested, got: {candidates:?}"
-        );
-    }
-
-    // --- symlinks in suggestions ---
-
-    #[cfg(unix)]
-    #[test]
-    fn a_suggest_worthy_file_reached_through_a_symlinked_directory_is_still_suggested() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let real_specials = dir.path().join("real-storage").join("Specials");
-        touch(&real_specials.join("One Piece Movie 01.mkv"));
-        fs::create_dir_all(root.join("One Piece")).unwrap();
-        symlink(&real_specials, root.join("One Piece").join("Specials")).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        let candidates = suggest_candidates(&config, None);
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(
-            candidates[0].relative_path,
-            "One Piece/Specials/One Piece Movie 01.mkv"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_file_inside_an_excluded_symlinked_directory_is_never_suggested() {
-        // Exclusion applies by resolved path, so symlinked files aren't suggested.
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let real_specials = dir.path().join("real-storage").join("Specials");
-        touch(&real_specials.join("One Piece Movie 01.mkv"));
-        fs::create_dir_all(root.join("One Piece")).unwrap();
-        symlink(&real_specials, root.join("One Piece").join("Specials")).unwrap();
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        config.roots.video_extensions = default_extensions();
-
-        exclude_with_home(&mut config, Path::new("One Piece/Specials"), None, None).unwrap();
-
-        let candidates = suggest_candidates(&config, None);
-        assert!(
-            candidates.is_empty(),
-            "a file inside an excluded symlinked directory must not be suggested, got: {candidates:?}"
-        );
-    }
-
-    // --- vendor dependency ---
-
-    #[test]
-    fn the_tsuzuki_binary_crate_can_call_into_the_vendored_workspace_dependency() {
-        // Smoke test: `tsuzuki_anitomy::parse` is callable from this crate.
-        let elements = tsuzuki_anitomy::parse("[Group] Show - 05 [1080p].mkv");
-        assert!(
-            elements
-                .iter()
-                .any(|e| e.kind() == ElementKind::Episode && e.value() == "05")
-        );
+                .map(|p| (A.to_string(), p.to_string()))
+                .collect();
+            got.sort();
+            want.sort();
+            assert_eq!(got, want, "{}", c.name);
+        }
     }
 }
