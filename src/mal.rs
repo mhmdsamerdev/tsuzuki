@@ -18,8 +18,6 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use rand::Rng;
-use rand::distributions::Alphanumeric;
 use serde::{Deserialize, Serialize};
 
 use crate::config::Config;
@@ -116,25 +114,45 @@ pub struct Pkce {
 
 /// A fresh verifier/challenge pair for one login attempt: 64 characters from
 /// `[A-Za-z0-9]`, within RFC 7636's charset and 43–128 length bound.
-pub fn generate_pkce() -> Pkce {
-    let verifier = random_alphanumeric(64);
-    Pkce {
+pub fn generate_pkce() -> io::Result<Pkce> {
+    let verifier = random_alphanumeric(64)?;
+    Ok(Pkce {
         code_challenge: verifier.clone(),
         code_verifier: verifier,
-    }
+    })
 }
 
 /// Generates a fresh CSRF `state` value for one login attempt.
-pub fn generate_state() -> String {
+pub fn generate_state() -> io::Result<String> {
     random_alphanumeric(32)
 }
 
-fn random_alphanumeric(len: usize) -> String {
-    rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(len)
-        .map(char::from)
-        .collect()
+fn random_alphanumeric(len: usize) -> io::Result<String> {
+    alphanumeric_from(len, |buf| {
+        getrandom::getrandom(buf).map_err(|e| io::Error::other(e.to_string()))
+    })
+}
+
+const ALPHABET: &[u8; 62] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+
+/// Maps bytes from `fill` onto `[A-Za-z0-9]`. Bytes of 248 and above (the
+/// tail past the last multiple of 62) are dropped so every symbol is equally likely.
+fn alphanumeric_from(
+    len: usize,
+    mut fill: impl FnMut(&mut [u8]) -> io::Result<()>,
+) -> io::Result<String> {
+    let mut out = String::with_capacity(len);
+    let mut buf = [0u8; 64];
+    while out.len() < len {
+        fill(&mut buf)?;
+        for &b in buf.iter().filter(|&&b| b < 248) {
+            if out.len() == len {
+                break;
+            }
+            out.push(ALPHABET[(b % 62) as usize] as char);
+        }
+    }
+    Ok(out)
 }
 
 // --- Authorize URL ---
@@ -760,14 +778,14 @@ mod tests {
 
     #[test]
     fn pkce_verifier_is_64_chars_within_rfc7636_bounds() {
-        let pkce = generate_pkce();
+        let pkce = generate_pkce().unwrap();
         assert_eq!(pkce.code_verifier.len(), 64);
         assert!((43..=128).contains(&pkce.code_verifier.len()));
     }
 
     #[test]
     fn pkce_verifier_uses_only_unreserved_characters() {
-        let pkce = generate_pkce();
+        let pkce = generate_pkce().unwrap();
         assert!(
             pkce.code_verifier
                 .chars()
@@ -779,21 +797,125 @@ mod tests {
 
     #[test]
     fn pkce_challenge_equals_verifier_under_plain_method() {
-        let pkce = generate_pkce();
+        let pkce = generate_pkce().unwrap();
         assert_eq!(pkce.code_challenge, pkce.code_verifier);
     }
 
     #[test]
+    fn random_alphanumeric_returns_exactly_the_requested_length() {
+        for len in [0, 1, 32, 64, 1000] {
+            assert_eq!(random_alphanumeric(len).unwrap().len(), len, "len {len}");
+        }
+    }
+
+    #[test]
+    fn random_alphanumeric_uses_only_ascii_letters_and_digits() {
+        let s = random_alphanumeric(5000).unwrap();
+        assert_eq!(
+            s.chars().find(|c| !c.is_ascii_alphanumeric()),
+            None,
+            "unexpected character in {s}"
+        );
+    }
+
+    #[test]
+    fn random_alphanumeric_over_a_large_sample_produces_all_62_symbols() {
+        let seen: std::collections::BTreeSet<char> =
+            random_alphanumeric(62_000).unwrap().chars().collect();
+        let expected: std::collections::BTreeSet<char> =
+            ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+        assert_eq!(seen, expected);
+    }
+
+    #[test]
+    fn random_alphanumeric_is_not_heavily_biased_towards_any_symbol() {
+        // 62,000 draws over 62 symbols: expect ~1000 each (sd ~31). 600..1400 is >12 sd wide.
+        let mut counts = std::collections::BTreeMap::new();
+        for c in random_alphanumeric(62_000).unwrap().chars() {
+            *counts.entry(c).or_insert(0usize) += 1;
+        }
+        let out_of_band: Vec<_> = counts
+            .iter()
+            .filter(|(_, n)| !(600..=1400).contains(*n))
+            .collect();
+        assert_eq!(out_of_band, Vec::<(&char, &usize)>::new());
+    }
+
+    /// A byte source that replays `bytes` in 64-byte chunks, cycling.
+    fn replay(bytes: &[u8]) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
+        let mut i = 0;
+        move |buf: &mut [u8]| {
+            for slot in buf.iter_mut() {
+                *slot = bytes[i % bytes.len()];
+                i += 1;
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn alphanumeric_from_maps_bytes_to_a_to_z_then_a_to_z_then_digits() {
+        // 0 -> 'A', 25 -> 'Z', 26 -> 'a', 51 -> 'z', 52 -> '0', 61 -> '9'.
+        let out = alphanumeric_from(6, replay(&[0, 25, 26, 51, 52, 61])).unwrap();
+        assert_eq!(out, "AZaz09");
+    }
+
+    #[test]
+    fn alphanumeric_from_wraps_bytes_at_62_and_keeps_247_as_the_last_accepted() {
+        let out = alphanumeric_from(4, replay(&[62, 63, 124, 247])).unwrap();
+        assert_eq!(out, "ABA9");
+    }
+
+    #[test]
+    fn alphanumeric_from_drops_bytes_from_248_up_instead_of_mapping_them() {
+        // 248..=255 are rejected; only the surrounding 0 and 1 produce output.
+        let out = alphanumeric_from(2, replay(&[248, 0, 255, 1, 250])).unwrap();
+        assert_eq!(out, "AB");
+    }
+
+    #[test]
+    fn alphanumeric_from_refills_when_a_chunk_is_mostly_rejected() {
+        // Every chunk is 63 rejected bytes then one accepted 'A'.
+        let mut chunk = vec![255u8; 63];
+        chunk.push(0);
+        let out = alphanumeric_from(5, replay(&chunk)).unwrap();
+        assert_eq!(out, "AAAAA");
+    }
+
+    #[test]
+    fn alphanumeric_from_stops_at_exactly_len_even_mid_chunk() {
+        let out = alphanumeric_from(3, replay(&[0, 1, 2, 3, 4, 5])).unwrap();
+        assert_eq!(out, "ABC");
+    }
+
+    #[test]
+    fn alphanumeric_from_zero_len_asks_for_no_bytes() {
+        let mut calls = 0;
+        let out = alphanumeric_from(0, |_| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((out.as_str(), calls), ("", 0));
+    }
+
+    #[test]
+    fn alphanumeric_from_propagates_a_source_failure() {
+        let err = alphanumeric_from(4, |_| Err(io::Error::other("no entropy"))).unwrap_err();
+        assert_eq!(err.to_string(), "no entropy");
+    }
+
+    #[test]
     fn successive_pkce_pairs_and_states_are_not_identical() {
-        let a = generate_pkce();
-        let b = generate_pkce();
+        let a = generate_pkce().unwrap();
+        let b = generate_pkce().unwrap();
         assert_ne!(a.code_verifier, b.code_verifier);
-        assert_ne!(generate_state(), generate_state());
+        assert_ne!(generate_state().unwrap(), generate_state().unwrap());
     }
 
     #[test]
     fn state_value_is_32_alphanumeric_chars() {
-        let state = generate_state();
+        let state = generate_state().unwrap();
         assert_eq!(state.len(), 32);
         assert!(state.chars().all(|c| c.is_ascii_alphanumeric()));
     }
@@ -823,8 +945,8 @@ mod tests {
     fn print_real_default_authorize_url_from_zero_config() {
         let config = Config::default();
         let client_id = resolve_client_id(&config);
-        let pkce = generate_pkce();
-        let state = generate_state();
+        let pkce = generate_pkce().unwrap();
+        let state = generate_state().unwrap();
         let url = authorize_url(
             client_id,
             config.mal.redirect_port,

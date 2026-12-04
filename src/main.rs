@@ -1333,8 +1333,12 @@ fn sync_login_command(config: &Config) -> ExitCode {
         Err(e) => return fail(&format!("could not resolve MAL token path: {e}")),
     };
 
-    let pkce = mal::generate_pkce();
-    let state = mal::generate_state();
+    let (pkce, state) = match (mal::generate_pkce(), mal::generate_state()) {
+        (Ok(p), Ok(s)) => (p, s),
+        (Err(e), _) | (_, Err(e)) => {
+            return fail(&format!("could not generate login secrets: {e}"));
+        }
+    };
     let port = config.mal.redirect_port;
 
     let listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
