@@ -8,8 +8,11 @@ pkgs.mkShell {
     pkgs.clippy
     pkgs.rustfmt
 
-    # Linker (`cc`) for Rust, and the C/asm part of ring.
+    # Linker (`cc`) for Rust.
     pkgs.gcc
+
+    # The HTTP client under test (`sync`, `update`).
+    pkgs.curl
 
     # Release packaging (`cargo dist`).
     pkgs.cargo-dist

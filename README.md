@@ -67,7 +67,7 @@ order, and `tsuzuki config` shows your settings.
 ## Optional: MyAnimeList sync
 
 Keep your MAL list up to date. Tsuzuki only ever moves your progress
-forward, never back.
+forward, never back. It needs `curl` installed.
 
 ```
 tsuzuki sync login

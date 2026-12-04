@@ -4,6 +4,7 @@ All notable changes to Tsuzuki are documented here.
 
 ## [Unreleased]
 
+- `sync` and `update` now use the system `curl` instead of a built-in HTTP client (smaller, pure-Rust build). A missing `curl` is reported up front; `sync login` checks before opening the browser.
 - ani-cli shows listed more than once in its history (e.g. after an ani-cli update) are tracked and resume normally.
 - `doctor` groups its report into mpv, Library, ani-cli and MyAnimeList, shows only what needs attention, and counts stale records instead of listing them.
 - `doctor` shows ani-cli as "ready" instead of a history count, puts a missing ani-cli or menu first, and names other mpv installs only when mpv wasn't pinned.

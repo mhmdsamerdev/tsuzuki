@@ -879,6 +879,105 @@ fn sync_without_a_prior_login_fails_cleanly_with_no_network_access() {
     );
 }
 
+// Without `curl`, every network command fails up front with one clear line.
+
+/// Runs the binary with a `PATH` that holds no programs, so `curl` is missing.
+fn run_without_curl(home: &Path, args: &[&str]) -> Output {
+    let empty_path = testutil::tempdir().unwrap();
+    Command::new(tsuzuki_bin())
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .env("PATH", empty_path.path())
+        .output()
+        .expect("failed to spawn the tsuzuki binary")
+}
+
+fn library_with_progress(home: &Path) {
+    let anime_root = home.join("Anime");
+    let file = anime_root.join("Monster").join("ep01.mkv");
+    touch(&file);
+    add_root(home, &anime_root);
+    write_quit_entry(home, "entry", &file, 300.0);
+    run_ok(home, &["list"]);
+}
+
+#[test]
+fn update_without_curl_fails_up_front_with_one_line_and_no_stdout() {
+    let home_dir = testutil::tempdir().unwrap();
+
+    let out = run_without_curl(home_dir.path(), &["update"]);
+
+    assert!(!out.status.success());
+    assert_eq!(stdout_of(&out), "");
+    assert_eq!(
+        stderr_of(&out),
+        "error: curl is not installed — `tsuzuki update` needs it\n"
+    );
+}
+
+#[test]
+fn sync_login_without_curl_fails_before_printing_the_url_or_opening_a_browser() {
+    let home_dir = testutil::tempdir().unwrap();
+
+    let out = run_without_curl(home_dir.path(), &["sync", "login"]);
+
+    assert!(!out.status.success());
+    assert_eq!(stdout_of(&out), "");
+    assert_eq!(
+        stderr_of(&out),
+        "error: curl is not installed — `tsuzuki sync login` needs it\n"
+    );
+}
+
+#[test]
+fn sync_without_curl_fails_once_instead_of_once_per_series() {
+    let home_dir = testutil::tempdir().unwrap();
+    let home = home_dir.path();
+    library_with_progress(home);
+
+    let out = run_without_curl(home, &["sync"]);
+
+    assert!(!out.status.success());
+    assert_eq!(stdout_of(&out), "");
+    assert_eq!(
+        stderr_of(&out),
+        "error: curl is not installed — `tsuzuki sync` needs it\n"
+    );
+}
+
+#[test]
+fn sync_with_nothing_eligible_succeeds_without_curl() {
+    let home_dir = testutil::tempdir().unwrap();
+
+    let out = run_without_curl(home_dir.path(), &["sync"]);
+
+    assert!(out.status.success(), "{}", stderr_of(&out));
+    assert_eq!(stdout_of(&out), "Nothing eligible to sync.\n");
+}
+
+#[test]
+fn sync_link_without_curl_reports_a_bad_series_name_before_missing_curl() {
+    let home_dir = testutil::tempdir().unwrap();
+    let home = home_dir.path();
+    library_with_progress(home);
+
+    let unknown = run_without_curl(home, &["sync", "link", "No Such Show", "--mal-id", "19"]);
+    let known = run_without_curl(home, &["sync", "link", "Monster", "--mal-id", "19"]);
+
+    assert!(!unknown.status.success());
+    assert!(
+        !stderr_of(&unknown).contains("curl"),
+        "a bad name must fail locally first, got: {}",
+        stderr_of(&unknown)
+    );
+    assert_eq!(
+        stderr_of(&known),
+        "error: curl is not installed — `tsuzuki sync link` needs it\n"
+    );
+}
+
 // A paused series is excluded from sync before any MAL auth or network access.
 
 #[test]

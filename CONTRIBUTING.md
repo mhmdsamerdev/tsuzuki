@@ -51,7 +51,8 @@ Run the perf benchmark if you touched reconcile, overview or script_log.
 - Test through the real binary in `tests/` when a change touches
   `config.toml`, `state.toml` or the mpv log.
 - Tests use temp directories only: never your real `$HOME`, real mpv or the
-  network. The full rules are in [`AGENTS.md`](AGENTS.md).
+  network. The HTTP tests talk to `127.0.0.1` through the system `curl`. The
+  full rules are in [`AGENTS.md`](AGENTS.md).
 
 ## Sending a PR
 

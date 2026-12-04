@@ -652,6 +652,13 @@ pub fn check_mal_auth(status: &crate::mal::TokenStatus) -> CheckResult {
         TokenStatus::RefreshRejected(_) => {
             CheckResult::fail("MyAnimeList", "sign-in expired").with_action("tsuzuki sync login")
         }
+        TokenStatus::NetworkError(reason) if reason == crate::http::CURL_MISSING => {
+            CheckResult::warn(
+                "MyAnimeList",
+                "could not verify sign-in (curl not installed)",
+            )
+            .with_action("install curl")
+        }
         TokenStatus::NetworkError(_) => {
             CheckResult::warn("MyAnimeList", "could not verify sign-in (network error)")
         }
@@ -1486,6 +1493,30 @@ mod tests {
     // --- 1i: MAL auth status ---
 
     use crate::mal::TokenStatus;
+
+    #[test]
+    fn check_mal_auth_network_error_from_a_missing_curl_names_curl_and_how_to_fix_it() {
+        let r = check_mal_auth(&TokenStatus::NetworkError(
+            crate::http::CURL_MISSING.to_string(),
+        ));
+        assert_eq!(
+            r,
+            CheckResult::warn(
+                "MyAnimeList",
+                "could not verify sign-in (curl not installed)"
+            )
+            .with_action("install curl")
+        );
+    }
+
+    #[test]
+    fn check_mal_auth_other_network_errors_stay_a_generic_network_error() {
+        let r = check_mal_auth(&TokenStatus::NetworkError("timed out".to_string()));
+        assert_eq!(
+            r,
+            CheckResult::warn("MyAnimeList", "could not verify sign-in (network error)")
+        );
+    }
 
     #[test]
     fn mal_auth_not_configured_is_warn() {

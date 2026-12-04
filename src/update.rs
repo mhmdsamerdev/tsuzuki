@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 
 use serde::Deserialize;
 
-use crate::http::{HttpResponse, build_agent, map_ureq_result};
+use crate::http::{HttpResponse, Method, Request, send};
 
 /// The compiled-in crate version. Shared with `doctor`'s version banner.
 pub fn current_version() -> &'static str {
@@ -147,11 +147,14 @@ struct ReleaseJson {
 /// GETs the latest-release endpoint, which already excludes drafts and
 /// pre-releases.
 fn fetch_latest_release(repo: &GithubRepo) -> Result<HttpResponse, UpdateCheckError> {
-    let agent = build_agent().map_err(|e| UpdateCheckError::Transport(e.to_string()))?;
-    let req = agent
-        .get(&repo.latest_release_api_url())
-        .header("User-Agent", user_agent());
-    map_ureq_result(req.call()).map_err(|e| UpdateCheckError::Transport(e.to_string()))
+    let user_agent = user_agent();
+    send(&Request {
+        method: Method::Get,
+        url: &repo.latest_release_api_url(),
+        headers: &[("User-Agent", &user_agent)],
+        form: &[],
+    })
+    .map_err(|e| UpdateCheckError::Transport(e.to_string()))
 }
 
 /// Checks the status, then extracts the release tag.

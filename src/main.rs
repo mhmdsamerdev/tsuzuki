@@ -445,6 +445,19 @@ fn fail(message: &str) -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// Fails before any work when `curl` is missing, for the commands that reach
+/// the network.
+fn require_curl(command: &str) -> Result<(), ExitCode> {
+    if http::curl_available() {
+        Ok(())
+    } else {
+        Err(fail(&format!(
+            "{} — `{command}` needs it",
+            http::CURL_MISSING
+        )))
+    }
+}
+
 /// `✓ <subject> — <result>`, the confirmation line shared by `add`,
 /// `exclude`, `pause`, `drop`, and `sync link`.
 fn confirm(subject: &str, result: &str) {
@@ -1326,6 +1339,10 @@ fn transition_series(
 /// `tsuzuki sync login`: one-time OAuth authorization (Authorization Code
 /// grant with PKCE; MAL only supports `code_challenge_method=plain`).
 fn sync_login_command(config: &Config) -> ExitCode {
+    // Before the browser opens, so a missing curl isn't found after the user approves.
+    if let Err(code) = require_curl("tsuzuki sync login") {
+        return code;
+    }
     let client_id = mal::resolve_client_id(config);
 
     let token_path = match mal::mal_token_path() {
@@ -1375,7 +1392,7 @@ fn sync_login_command(config: &Config) -> ExitCode {
         Err(e) => return fail(&e.to_string()),
     };
 
-    let client = mal::UreqClient;
+    let client = mal::CurlClient;
     let now = state::now_unix();
     let token = match mal::exchange_code(&client, client_id, &code, &pkce.code_verifier, port, now)
     {
@@ -1442,12 +1459,16 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         return ExitCode::SUCCESS;
     }
 
-    let ureq_client = mal::UreqClient;
-    let access_token = match ensure_sync_access_token(&ureq_client, config) {
+    if let Err(code) = require_curl("tsuzuki sync") {
+        return code;
+    }
+
+    let curl_client = mal::CurlClient;
+    let access_token = match ensure_sync_access_token(&curl_client, config) {
         Ok(t) => t,
         Err(code) => return code,
     };
-    let client = match refreshing_client(&ureq_client, config) {
+    let client = match refreshing_client(&curl_client, config) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1623,12 +1644,16 @@ fn sync_link_command(
         Err(e) => return print_target_error(&e, "sync link"),
     };
 
-    let ureq_client = mal::UreqClient;
-    let access_token = match ensure_sync_access_token(&ureq_client, config) {
+    if let Err(code) = require_curl("tsuzuki sync link") {
+        return code;
+    }
+
+    let curl_client = mal::CurlClient;
+    let access_token = match ensure_sync_access_token(&curl_client, config) {
         Ok(t) => t,
         Err(code) => return code,
     };
-    let client = match refreshing_client(&ureq_client, config) {
+    let client = match refreshing_client(&curl_client, config) {
         Ok(c) => c,
         Err(code) => return code,
     };
@@ -1844,7 +1869,7 @@ fn doctor_command(
 
     let mal_headline = match mal::mal_token_path() {
         Ok(token_path) => {
-            let mal_client = mal::UreqClient;
+            let mal_client = mal::CurlClient;
             let status = mal::token_status(
                 &mal_client,
                 &token_path,
@@ -1884,6 +1909,9 @@ fn doctor_command(
 /// `tsuzuki update`: checks for a newer release and installs it. Needs no
 /// config or state.
 fn update_command() -> ExitCode {
+    if let Err(code) = require_curl("tsuzuki update") {
+        return code;
+    }
     let current = update::current_version();
     let status = match update::check_for_update() {
         Ok(status) => status,

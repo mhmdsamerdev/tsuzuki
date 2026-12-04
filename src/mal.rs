@@ -8,7 +8,7 @@
 //! `Debug`, and `TokenStatus` carries no credential.
 //!
 //! All network access goes through the [`MalHttpClient`] trait; only
-//! [`UreqClient`] touches the network, so everything else is testable with a
+//! [`CurlClient`] touches the network, so everything else is testable with a
 //! fake client.
 
 use std::collections::HashMap;
@@ -372,7 +372,7 @@ fn write_http_response(stream: &mut TcpStream, status: u16, message: &str) -> io
 
 // Defined in `crate::http`; re-exported for `sync.rs`.
 pub use crate::http::{HttpError, HttpResponse};
-use crate::http::{build_agent, map_ureq_result};
+use crate::http::{Method, Request, send};
 
 /// The MAL HTTP surface: `post_form` for the OAuth token endpoint, `get` and
 /// `patch_form` for the authenticated data API.
@@ -396,14 +396,17 @@ pub trait MalHttpClient {
     ) -> Result<HttpResponse, HttpError>;
 }
 
-/// The real client: blocking `ureq` through `crate::http::build_agent`. The
-/// bare `ureq::post`/`ureq::get` shortcuts must not be used; see `crate::http`.
-pub struct UreqClient;
+/// The real client: one `curl` process per request through `crate::http`.
+pub struct CurlClient;
 
-impl MalHttpClient for UreqClient {
+impl MalHttpClient for CurlClient {
     fn post_form(&self, url: &str, params: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
-        let agent = build_agent()?;
-        map_ureq_result(agent.post(url).send_form(params.iter().copied()))
+        send(&Request {
+            method: Method::Post,
+            url,
+            headers: &[],
+            form: params,
+        })
     }
 
     fn get(
@@ -412,14 +415,13 @@ impl MalHttpClient for UreqClient {
         bearer_token: &str,
         query: &[(&str, &str)],
     ) -> Result<HttpResponse, HttpError> {
-        let agent = build_agent()?;
-        let mut req = agent
-            .get(url)
-            .header("Authorization", format!("Bearer {bearer_token}"));
-        for (key, value) in query {
-            req = req.query(key, value);
-        }
-        map_ureq_result(req.call())
+        let auth = format!("Bearer {bearer_token}");
+        send(&Request {
+            method: Method::Get,
+            url,
+            headers: &[("Authorization", &auth)],
+            form: query,
+        })
     }
 
     fn patch_form(
@@ -428,11 +430,13 @@ impl MalHttpClient for UreqClient {
         bearer_token: &str,
         params: &[(&str, &str)],
     ) -> Result<HttpResponse, HttpError> {
-        let agent = build_agent()?;
-        let req = agent
-            .patch(url)
-            .header("Authorization", format!("Bearer {bearer_token}"));
-        map_ureq_result(req.send_form(params.iter().copied()))
+        let auth = format!("Bearer {bearer_token}");
+        send(&Request {
+            method: Method::Patch,
+            url,
+            headers: &[("Authorization", &auth)],
+            form: params,
+        })
     }
 }
 
@@ -1560,15 +1564,15 @@ mod tests {
         assert!(debug.contains("<redacted>"));
     }
 
-    // --- Real network smoke test: UreqClient's TLS backend is actually wired up ---
+    // --- Real network smoke test: CurlClient's TLS backend is actually wired up ---
 
     /// The real client's TLS backend works: garbage credentials still get an
     /// HTTP rejection from MAL rather than a transport error. The fake
     /// client used elsewhere can't catch this. Harmless, but a live call.
     #[test]
     #[ignore = "makes a real (but harmless — garbage credentials, no login) network call to MyAnimeList"]
-    fn real_ureq_client_actually_reaches_mal_over_https() {
-        let client = UreqClient;
+    fn real_curl_client_actually_reaches_mal_over_https() {
+        let client = CurlClient;
         let result = client.post_form(
             TOKEN_URL,
             &[
@@ -1590,7 +1594,7 @@ mod tests {
             }
             Err(e) => panic!(
                 "expected a real HTTP response (even a rejection) from MAL, got a \
-                 transport-level failure instead — the TLS backend may be broken again: {e}"
+                 transport-level failure instead — curl's TLS may be broken: {e}"
             ),
         }
     }
@@ -1601,7 +1605,7 @@ mod tests {
     #[test]
     #[ignore = "makes a real (but harmless — fake code, no login) network call to MyAnimeList"]
     fn default_client_id_authenticates_without_a_client_secret() {
-        let client = UreqClient;
+        let client = CurlClient;
         let result = client
             .post_form(
                 TOKEN_URL,
