@@ -5,7 +5,7 @@ All notable changes to Tsuzuki are documented here.
 ## [Unreleased]
 
 - Faster commands on large libraries: `status` and `resume` no longer walk every series, and mpv-log paths resolve with far fewer filesystem calls.
-- Much faster first launch after a reboot or cache flush on big libraries: the mpv log is read in parallel.
+- Much faster first launch after a reboot or cache flush on big libraries: the mpv log is read in parallel, and files played from outside every tracked folder are no longer looked up on disk (a play logged through a symlink that sits outside all tracked folders is no longer matched).
 
 ## [v0.3.0]
 

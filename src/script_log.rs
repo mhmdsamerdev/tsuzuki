@@ -181,7 +181,7 @@ pub(crate) fn scan_script_log_full(
 
     let mut files = Vec::new();
     let mut streams = Vec::new();
-    for (key, entry) in read_entries(&paths, home) {
+    for (key, entry) in read_entries(&paths, resolved, home) {
         match key {
             Some(key) => files.push((key, entry)),
             None => streams.push(entry),
@@ -312,22 +312,53 @@ const PARALLEL_READ_MIN: usize = 128;
 /// Reads wait on the disk, not the CPU, so this doesn't follow the core count.
 const READ_THREADS: usize = 8;
 
+/// Whether a logged file could belong to a tracked root, judged by its path
+/// alone, with no disk access: it sits under a root as typed, under a root's
+/// real path, or under a series folder symlinked out of a root. A path with
+/// `.` or `..` can lead anywhere, so it always counts. Anything else, even
+/// reached through a symlink into a root, is not followed.
+fn may_belong_to_a_root(logged: &Path, resolved: &[ResolvedRoot]) -> bool {
+    if logged
+        .components()
+        .any(|c| matches!(c, Component::CurDir | Component::ParentDir))
+    {
+        return true;
+    }
+    resolved.iter().any(|r| {
+        logged.starts_with(&r.expanded_root)
+            || logged.starts_with(&r.real_root)
+            || r.outside_children
+                .iter()
+                .any(|(_, real_child)| logged.starts_with(real_child))
+    })
+}
+
 /// Parses each entry file; a stream entry (with a title) comes back with no
-/// key, a file entry with its canonical source path. Large logs are split
-/// across threads: a cold disk serves overlapping small reads far faster than
-/// one after another.
-fn read_entries(paths: &[PathBuf], home: Option<&Path>) -> Vec<(Option<PathBuf>, ScriptLogEntry)> {
+/// key, a file entry with its canonical source path. A file entry that can't
+/// belong to a root is dropped before any disk lookup of its path: a library
+/// on a spun-down HDD would otherwise wake for every file ever played. Large
+/// logs are split across threads: a cold disk serves overlapping small reads
+/// far faster than one after another.
+fn read_entries(
+    paths: &[PathBuf],
+    resolved: &[ResolvedRoot],
+    home: Option<&Path>,
+) -> Vec<(Option<PathBuf>, ScriptLogEntry)> {
     let read_chunk = |chunk: &[PathBuf]| {
         let mut normalizer = Normalizer::new(home);
         chunk
             .iter()
             .filter_map(|path| parse_entry_file(path))
-            .map(|entry| {
-                let key = entry
-                    .title
-                    .is_none()
-                    .then(|| normalizer.normalize(&entry.source_path));
-                (key, entry)
+            .filter_map(|entry| {
+                if entry.title.is_some() {
+                    return Some((None, entry));
+                }
+                let logged = expand_tilde(&entry.source_path, home);
+                if !may_belong_to_a_root(&logged, resolved) {
+                    return None;
+                }
+                let key = normalizer.normalize(&logged);
+                Some((Some(key), entry))
             })
             .collect::<Vec<_>>()
     };
@@ -556,6 +587,24 @@ mod tests {
                     ("log", "a", q("Elsewhere/clip.mkv", "1.0"), 0),
                     ("log", "b", q("Anime2/Show/ep01.mkv", "1.0"), 0),
                 ],
+                ..Default::default()
+            },
+            // a symlink outside every root is never followed into one
+            ScanCase {
+                name: "symlink_from_outside_into_a_root_not_followed",
+                touch: &[EP1],
+                links: &[(EP1, "Elsewhere/link.mkv")],
+                roots: &["Anime"],
+                logged: vec![("log", "a", q("Elsewhere/link.mkv", "1.0"), 0)],
+                ..Default::default()
+            },
+            // `..` can lead into a root from anywhere, so it is resolved
+            ScanCase {
+                name: "dotdot_path_into_a_root_resolved",
+                touch: &[EP1, "Elsewhere/x.mkv"],
+                roots: &["Anime"],
+                logged: vec![("log", "a", q("Elsewhere/../Anime/Show/ep01.mkv", "5.0"), 0)],
+                files: &[(EP1, "Elsewhere/../Anime/Show/ep01.mkv", Some(5.0), 0)],
                 ..Default::default()
             },
             // a fresher duplicate of x must not drop the undisputed y

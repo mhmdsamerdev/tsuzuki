@@ -14,17 +14,18 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// Upper bound for every warm command's median: ~1.4× the slowest measured
-/// (`list`, ~105 ms on an NVMe laptop with btrfs). The same fixture ran
-/// 165-220 ms before per-entry path resolution was cached, so it trips on
-/// that regression. Machine drift (thermals, background load) can reach
-/// ~150 ms, so an occasional spurious failure is expected; rerun.
-const WARM_BUDGET: Duration = Duration::from_millis(150);
+/// Upper bound for every warm command's median. The slowest measured was
+/// ~57 ms (`list`, NVMe laptop, btrfs); the same machine drifted up to ~1.75×
+/// between runs on unchanged code, so this leaves that much headroom while
+/// still failing on the older ~80-220 ms behavior.
+const WARM_BUDGET: Duration = Duration::from_millis(100);
 
 /// Upper bound for every cold-cache command's median, on the project's disk.
-/// Over 15 runs on an NVMe laptop with btrfs the slowest command's median
-/// ranged 183-245 ms; before the log was read in parallel it was 317-367 ms.
-const COLD_BUDGET: Duration = Duration::from_millis(300);
+/// The slowest measured was ~185 ms; the code before the log was read in
+/// parallel and outside-root entries skipped measured 317-367 ms. This
+/// fixture is NVMe: a library on a spun-down HDD is dominated by wake-up and
+/// seeks, which this test can't show.
+const COLD_BUDGET: Duration = Duration::from_millis(250);
 
 const WARM_RUNS: usize = 9;
 const COLD_RUNS: usize = 5;

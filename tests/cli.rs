@@ -1231,7 +1231,9 @@ fn a_played_file_is_attributed_to_its_root_under_every_root_layout() {
         "In progress:\n  Bleach — ep. 1 (05:00) (1 files)  [rewatch]\n\nNever started:\n  Monster (1 files)  [anime]\n"
     );
 
-    // A root stored through a symlink matches the real path mpv logs, and the reverse.
+    // A root stored through a symlink matches the real path mpv logs. The
+    // reverse is not followed: a symlink outside every root is never resolved,
+    // so a stored real root does not match a play logged through an alias of it.
     let dir = testutil::tempdir().unwrap();
     let home = dir.path();
     touch(&home.join("real/Monster/ep01.mkv"));
@@ -1248,7 +1250,7 @@ fn a_played_file_is_attributed_to_its_root_under_every_root_layout() {
     let real = home.join("real").to_str().unwrap().to_string();
     assert_eq!(
         played(home, &[real], &home.join("link/Monster/ep01.mkv")),
-        one_in_progress
+        "Never started:\n  Monster (1 files)\n"
     );
 
     // A root stored with a trailing slash.
