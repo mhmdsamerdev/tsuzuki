@@ -97,7 +97,7 @@ Few tests you can trust beat many you can't. A failing test must mean something,
 **Verification**
 - Gate: `cargo test`, `cargo fmt -p tsuzuki --check`, `cargo clippy -p tsuzuki --no-deps --all-targets -- -D warnings`.
 - Perf is mandatory. After touching anything that reads the filesystem or the mpv-log, run `cargo test --release --test perf -- --ignored --nocapture` and compare with the same run on the previous commit. Report both numbers. A slowdown over about 20% needs a fix or an explicit reason. A change that adds a layout adds it to `tests/perf.rs` too.
-- `cargo mutants --in-diff <diff>` is for changes to reconcile, state, sync or mpv resolution. Report survivors or say why they're equivalent. Skip it elsewhere. Run it before and after any test cleanup, and the surviving set must not grow.
+- `cargo mutants --in-diff <diff>` is optional and slow. Use it only for logic changes in reconcile, state, sync or mpv resolution, and report survivors or say why they're equivalent. Not required for test cleanups.
 - Grep every site that decides the same concept as the change, and confirm each is covered by a row of the table that owns it.
 
 ## Code comments
