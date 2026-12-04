@@ -9,9 +9,6 @@ on:
         required: false
         type: string
 
-permissions:
-  actions: read
-
 jobs:
   gate:
     name: ci-gate
