@@ -169,7 +169,7 @@ jobs:
     needs:
       - plan
     if: ${{ needs.plan.outputs.publishing == 'true' || fromJson(needs.plan.outputs.val).ci.github.pr_run_mode == 'upload' }}
-    uses: ./.github/workflows/ci.yml
+    uses: ./.github/workflows/ci-gate.yml
     with:
       plan: ${{ needs.plan.outputs.val }}
     secrets: inherit

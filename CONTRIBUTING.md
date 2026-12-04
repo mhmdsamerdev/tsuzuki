@@ -77,5 +77,6 @@ Run the perf benchmark if you touched reconcile, overview or script_log.
    git push origin vX.Y.Z
    ```
 
-   The tag starts the release workflow. Check that it passes and the release
+   The tag starts the release workflow. It waits for the commit's CI on
+   `main` and publishes nothing if that CI failed. Check that it passes and the release
    has both Linux builds and the install script.

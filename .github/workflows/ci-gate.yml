@@ -1,0 +1,53 @@
+name: CI gate
+
+# Called by release.yml: a tag can't publish unless the push CI of the same
+# commit passed. Waits for it if it is still running.
+on:
+  workflow_call:
+    inputs:
+      plan:
+        required: false
+        type: string
+
+permissions:
+  actions: read
+
+jobs:
+  gate:
+    name: ci-gate
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Wait for CI on this commit
+        shell: bash
+        run: |
+          missing=0
+          while true; do
+            run=$(gh run list --workflow ci.yml --event push --commit "$GITHUB_SHA" \
+              --json status,conclusion,createdAt,url \
+              --jq 'sort_by(.createdAt) | last // empty')
+            if [ -z "$run" ]; then
+              missing=$((missing + 1))
+              if [ "$missing" -gt 10 ]; then
+                echo "::error::No CI run found for $GITHUB_SHA. Push the commit to main first."
+                exit 1
+              fi
+            else
+              status=$(jq -r .status <<<"$run")
+              conclusion=$(jq -r .conclusion <<<"$run")
+              url=$(jq -r .url <<<"$run")
+              if [ "$status" = completed ]; then
+                if [ "$conclusion" = success ]; then
+                  echo "CI passed: $url"
+                  exit 0
+                fi
+                echo "::error::CI on $GITHUB_SHA ended with '$conclusion': $url"
+                exit 1
+              fi
+              echo "CI is $status, waiting: $url"
+            fi
+            sleep 30
+          done
