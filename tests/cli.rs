@@ -1281,6 +1281,27 @@ fn a_played_file_is_attributed_to_its_root_under_every_root_layout() {
 }
 
 #[test]
+fn commands_skip_a_vanished_root_and_a_dangling_series_link_and_keep_the_rest() {
+    // A drive that is unplugged or unmounted, and a series link whose target is gone.
+    let dir = testutil::tempdir().unwrap();
+    let home = dir.path();
+    touch(&home.join("Anime/Monster/ep01.mkv"));
+    std::os::unix::fs::symlink(home.join("Unplugged/Gone"), home.join("Anime/Gone")).unwrap();
+    touch(&home.join("Away/Bleach/ep01.mkv"));
+    add_root(home, &home.join("Anime"));
+    run_ok(home, &["add", home.join("Away").to_str().unwrap()]);
+    write_quit_entry(home, "gone", &home.join("Unplugged/Gone/ep01.mkv"), 300.0);
+    write_quit_entry(home, "monster", &home.join("Anime/Monster/ep01.mkv"), 300.0);
+    fs::remove_dir_all(home.join("Away")).unwrap();
+
+    assert_eq!(run_ok(home, &["status"]), "Monster — ep. 1 (05:00)\n");
+    assert_eq!(
+        run_ok(home, &["list"]),
+        "In progress:\n  Monster — ep. 1 (05:00) (1 files)\n"
+    );
+}
+
+#[test]
 fn an_eof_completes_only_the_played_series_under_every_root_layout() {
     let finished = |home: &Path, roots: &[String], file: &Path| -> String {
         for root in roots {

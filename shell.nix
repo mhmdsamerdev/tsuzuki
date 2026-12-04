@@ -20,6 +20,9 @@ pkgs.mkShell {
     # Mutation testing.
     pkgs.cargo-mutants
 
+    # Lists the paths a command touches (`perf_access`, Linux only).
+    pkgs.strace
+
     # Test runner with one summary line (`cargo nextest run`).
     pkgs.cargo-nextest
   ];

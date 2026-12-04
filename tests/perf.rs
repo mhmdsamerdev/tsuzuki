@@ -2,9 +2,15 @@
 //! large mpv-log, timed on the real release binary. Warm and cold-cache runs
 //! are separate tests with separate budgets, so a regression names which grew.
 //!
+//! A third test, `perf_access`, counts no time: it lists the paths each command
+//! touches (via `strace`) and fails on any lookup of a file that command has no
+//! business with. Wall time on a fast disk can't see that cost, but a library
+//! or play history on a spun-down HDD, NAS or autofs mount pays for each lookup.
+//!
 //! Warm: `cargo test --release --test perf perf_warm -- --ignored --nocapture`
 //! Cold: `sudo -v && cargo test --release --test perf perf_cold -- --ignored --nocapture`
 //! (the cold test drops the OS caches through `sudo -n`).
+//! Access: `cargo test --release --test perf perf_access -- --ignored --nocapture`
 
 #[path = "../src/testutil.rs"]
 mod testutil;
@@ -86,10 +92,19 @@ fn bypass_real_mpv(home: &Path) {
     fs::write(&path, patched).unwrap();
 }
 
-/// One `tsuzuki.lua` quit entry (no duration) at `position_seconds`.
+/// One `tsuzuki.lua` quit entry (no duration) at `position_seconds`, in the
+/// native log dir.
 fn quit_entry(home: &Path, entry_name: &str, source_file: &Path, position_seconds: f64) {
-    let dir = home.join(".local/share/tsuzuki/mpv-log");
-    fs::create_dir_all(&dir).unwrap();
+    quit_entry_in(
+        &home.join(".local/share/tsuzuki/mpv-log"),
+        entry_name,
+        source_file,
+        position_seconds,
+    );
+}
+
+fn quit_entry_in(dir: &Path, entry_name: &str, source_file: &Path, position_seconds: f64) {
+    fs::create_dir_all(dir).unwrap();
     fs::write(
         dir.join(entry_name),
         format!(
@@ -100,10 +115,16 @@ fn quit_entry(home: &Path, entry_name: &str, source_file: &Path, position_second
     .unwrap();
 }
 
-/// Two tracked roots (`Anime` and the nested `Anime/[RE]`), 173 series of 24
-/// files (one symlinked in from outside, one with symlinked season folders, one
-/// with symlinked episode files), and 5 000 mpv-log entries, 3 500 of them for
-/// files outside every root (the files exist, as in a real library). 68 series end up in progress.
+/// Where Flatpak mpv logs.
+const FLATPAK_LOG: &str = ".var/app/io.mpv.Mpv/data/tsuzuki/mpv-log";
+
+/// Two tracked roots (`Anime`, added with a trailing slash, and the nested
+/// `Anime/[RE]`), 173 series of 24 files (one symlinked in from outside, one
+/// with symlinked season folders, one with symlinked episode files), and 5 300
+/// mpv-log entries, 1 000 of them in the Flatpak log dir. 3 800 are for files
+/// outside every root: 3 500 in a deep `Archive` tree (the files exist, like a
+/// play history on another disk) and 300 under `Unplugged`, which doesn't
+/// exist (a drive that is gone). 68 series end up in progress.
 fn large_library(home: &Path) {
     let anime = home.join("Anime");
     let rewatches = anime.join("[RE]");
@@ -138,7 +159,8 @@ fn large_library(home: &Path) {
         .unwrap();
     }
 
-    run_expecting(home, &["add", anime.to_str().unwrap()], 0);
+    let anime_with_slash = format!("{}/", anime.display());
+    run_expecting(home, &["add", &anime_with_slash], 0);
     run_expecting(home, &["add", rewatches.to_str().unwrap()], 0);
     bypass_real_mpv(home);
 
@@ -168,9 +190,22 @@ fn large_library(home: &Path) {
         quit_entry(home, &format!("r{i:02}"), &file, 300.0);
     }
     for n in 0..3_494 {
-        let file = home.join(format!("Downloads/clip{n:04}.mkv"));
+        let file = home.join(format!(
+            "Archive/Home/Trip {:02}/Videos/clip{n:04}.mkv",
+            n / 100
+        ));
         touch(&file);
-        quit_entry(home, &format!("u{n:04}"), &file, 300.0);
+        let entry = format!("u{n:04}");
+        if n < 1_000 {
+            let dir = home.join(FLATPAK_LOG);
+            quit_entry_in(&dir, &entry, &file, 300.0);
+        } else {
+            quit_entry(home, &entry, &file, 300.0);
+        }
+    }
+    for n in 0..300 {
+        let file = home.join(format!("Unplugged/Disk/old{n:03}.mkv"));
+        quit_entry(home, &format!("g{n:03}"), &file, 300.0);
     }
 }
 
@@ -303,4 +338,73 @@ fn perf_warm_large_library_every_command_stays_under_budget() {
 fn perf_cold_large_library_every_command_stays_under_budget() {
     let home_dir = large_library_fixture();
     assert_within_budget("cold", home_dir.path(), COLD_BUDGET, cold_median_time);
+}
+
+/// Every path a `tsuzuki <args>` run looked up, from `strace`.
+#[cfg(target_os = "linux")]
+fn touched_paths(home: &Path, args: &[&str]) -> Vec<std::path::PathBuf> {
+    let trace = home.join("strace.out");
+    let status = Command::new("strace")
+        .args(["-f", "-e", "trace=%file", "-o"])
+        .arg(&trace)
+        .arg("--")
+        .arg(env!("CARGO_BIN_EXE_tsuzuki"))
+        .args(args)
+        .env("HOME", home)
+        .env_remove("XDG_CONFIG_HOME")
+        .env_remove("XDG_DATA_HOME")
+        .output()
+        .expect("failed to spawn strace; run inside nix-shell");
+    assert!(
+        status.status.code().is_some(),
+        "strace failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let text = fs::read_to_string(&trace).unwrap();
+    text.lines()
+        .filter_map(|line| {
+            let rest = &line[line.find('"')? + 1..];
+            Some(std::path::PathBuf::from(&rest[..rest.find('"')?]))
+        })
+        .collect()
+}
+
+#[test]
+#[ignore = "needs strace; run in release: cargo test --release --test perf perf_access -- --ignored --nocapture"]
+#[cfg(target_os = "linux")]
+fn perf_access_commands_touch_only_what_they_need() {
+    let home_dir = large_library_fixture();
+    let home = home_dir.path();
+
+    // Play history from outside every root, on a disk that may be asleep, over
+    // the network or gone, must cost no lookup at all.
+    let outside = [home.join("Archive"), home.join("Unplugged")];
+    // Episodes of a series nothing was played in and no state names: only
+    // `list` and `start` show file counts, so no other command walks them.
+    let unwalked: Vec<_> = (100..=150)
+        .flat_map(|i| (11..=24).map(move |ep| format!("Anime/Series {i:03}/ep{ep:02}.mkv")))
+        .map(|rel| home.join(rel))
+        .collect();
+
+    let mut failures = std::collections::BTreeSet::new();
+    for (args, _) in COMMANDS {
+        let touched = touched_paths(home, args);
+        let label = label(args);
+        let counts_files = matches!(args.first(), Some(&"list" | &"start"));
+        for path in &touched {
+            if outside.iter().any(|dir| path.starts_with(dir)) {
+                failures.insert(format!("{label}: looked up outside-root history {path:?}"));
+            }
+            if !counts_files && unwalked.contains(path) {
+                failures.insert(format!("{label}: walked an unplayed series {path:?}"));
+            }
+        }
+        println!("access {label:<20} {:>6} lookups", touched.len());
+    }
+    assert!(
+        failures.is_empty(),
+        "{} unneeded lookups, first: {:?}",
+        failures.len(),
+        failures.iter().take(5).collect::<Vec<_>>()
+    );
 }

@@ -41,6 +41,7 @@ Handy extras:
 ```
 cargo nextest run <name>    # one test by name (nix-shell only)
 cargo test --release --test perf perf_warm -- --ignored --nocapture
+cargo test --release --test perf perf_access -- --ignored --nocapture   # which paths each command looks up
 ```
 
 Run the perf benchmark if you touched reconcile, overview or script_log.
