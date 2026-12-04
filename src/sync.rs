@@ -1068,1550 +1068,9 @@ mod tests {
     use std::cell::RefCell;
     use std::fs;
 
-    /// `fuzzy_match_threshold` for end-to-end `run_sync` tests that aren't about
-    /// the threshold boundary.
-    const TEST_FUZZY_MATCH_THRESHOLD: f64 = 0.8;
-
-    // --- Title normalization ---
-
-    #[test]
-    fn normalize_strips_brackets_case_and_whitespace() {
-        assert_eq!(normalize_title("One Piece"), "one piece");
-        assert_eq!(normalize_title("  One   Piece  "), "one piece");
-        assert_eq!(normalize_title("ONE PIECE"), "one piece");
-        assert_eq!(normalize_title("One Piece (1999)"), "one piece");
-        assert_eq!(normalize_title("[SubsPlease] One Piece"), "one piece");
-        assert_eq!(normalize_title("One Piece {TV}"), "one piece");
-        assert_eq!(
-            normalize_title("One (nested (deep) stuff) Piece"),
-            "one piece"
-        );
-    }
-
-    #[test]
-    fn normalize_handles_unbalanced_brackets_without_panicking() {
-        // Defensive: a stray closing bracket must not underflow/panic.
-        assert_eq!(normalize_title("One Piece)"), "one piece");
-        assert_eq!(normalize_title("(One Piece"), "");
-    }
-
-    // --- Exact-match linking ---
-
-    fn entry(id: u32, main: &str, en: &str, ja: &str, synonyms: &[&str]) -> AnimeListEntry {
-        AnimeListEntry {
-            id,
-            titles: AnimeTitles {
-                main: main.to_string(),
-                en: en.to_string(),
-                ja: ja.to_string(),
-                synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
-            },
-            num_episodes_watched: 0,
-            num_episodes: 0,
-            status: MalListStatus::Unknown,
-        }
-    }
-
-    #[test]
-    fn exact_match_on_main_title_case_and_whitespace_insensitive() {
-        let entries = vec![entry(1, "One Piece", "", "", &[])];
-        assert_eq!(
-            find_exact_match("  ONE piece ", &entries).map(|e| e.id),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn exact_match_on_english_title() {
-        let entries = vec![entry(1, "Shingeki no Kyojin", "Attack on Titan", "", &[])];
-        assert_eq!(
-            find_exact_match("Attack on Titan", &entries).map(|e| e.id),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn exact_match_on_japanese_title() {
-        let entries = vec![entry(1, "One Piece", "", "ワンピース", &[])];
-        assert_eq!(
-            find_exact_match("ワンピース", &entries).map(|e| e.id),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn exact_match_on_a_synonym() {
-        let entries = vec![entry(1, "Cowboy Bebop", "", "", &["Kaubōi Bibappu"])];
-        assert_eq!(
-            find_exact_match("Kaubōi Bibappu", &entries).map(|e| e.id),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn exact_match_ignores_bracketed_annotations_on_the_local_side() {
-        let entries = vec![entry(1, "One Piece", "", "", &[])];
-        assert_eq!(
-            find_exact_match("[Erai-raws] One Piece (2023)", &entries).map(|e| e.id),
-            Some(1)
-        );
-    }
-
-    #[test]
-    fn no_exact_match_returns_none_not_a_fuzzy_guess() {
-        let entries = vec![entry(1, "One Piece", "", "", &[])];
-        assert_eq!(find_exact_match("One Piece: Special", &entries), None);
-        assert_eq!(find_exact_match("Two Piece", &entries), None);
-    }
-
-    // --- Similarity ranking (display-only) ---
-
-    #[test]
-    fn identical_titles_have_similarity_one() {
-        assert_eq!(title_similarity("One Piece", "one piece"), 1.0);
-    }
-
-    #[test]
-    fn rank_candidates_orders_by_similarity_and_truncates() {
-        let entries = vec![
-            entry(1, "One Piece", "", "", &[]),
-            entry(2, "One Punch Man", "", "", &[]),
-            entry(3, "Totally Unrelated Show", "", "", &[]),
-        ];
-        let ranked = rank_candidates("One Piece:", &entries, 2);
-        assert_eq!(ranked.len(), 2);
-        assert_eq!(ranked[0].mal_id, 1, "the near-exact title must rank first");
-        assert!(ranked[0].similarity > ranked[1].similarity);
-    }
-
-    #[test]
-    fn rank_candidates_never_auto_selects_only_displays() {
-        // A top-ranked candidate is not an exact match.
-        let entries = vec![entry(1, "One Piece Special", "", "", &[])];
-        assert_eq!(find_exact_match("One Piece", &entries), None);
-        let ranked = rank_candidates("One Piece", &entries, 5);
-        assert_eq!(ranked.len(), 1);
-    }
-
-    // --- best_candidate: the threshold gate on what's worth suggesting ---
-
-    #[test]
-    fn best_candidate_is_none_when_the_top_result_is_below_threshold() {
-        let entries = vec![entry(1, "Totally Unrelated Show", "", "", &[])];
-        assert_eq!(best_candidate("One Piece", &entries, 0.8), None);
-    }
-
-    #[test]
-    fn best_candidate_is_some_when_the_top_result_clears_threshold() {
-        let entries = vec![entry(1, "One Piece!", "", "", &[])];
-        let candidate = best_candidate("One Piece", &entries, 0.8).unwrap();
-        assert_eq!(candidate.mal_id, 1);
-    }
-
-    #[test]
-    fn best_candidate_boundary_is_inclusive() {
-        let entries = vec![entry(1, "abcde", "", "", &[])];
-        // Exactly 0.8 similarity to "abcd" (1 edit / 5 chars) — must pass a
-        // threshold of exactly 0.8, not require strictly greater than.
-        assert_eq!(title_similarity("abcd", "abcde"), 0.8);
-        assert!(best_candidate("abcd", &entries, 0.8).is_some());
-    }
-
-    // --- Merge decision table ---
-
-    #[test]
-    fn merge_local_greater_than_mal_pushes_local() {
-        assert_eq!(decide_merge(10, 5), MergeAction::Push(10));
-        assert_eq!(decide_merge(1, 0), MergeAction::Push(1));
-    }
-
-    #[test]
-    fn merge_mal_greater_than_local_pulls_mal() {
-        assert_eq!(decide_merge(5, 10), MergeAction::Pull(10));
-        assert_eq!(decide_merge(0, 1), MergeAction::Pull(1));
-    }
-
-    #[test]
-    fn merge_equal_is_noop() {
-        assert_eq!(decide_merge(0, 0), MergeAction::NoOp);
-        assert_eq!(decide_merge(42, 42), MergeAction::NoOp);
-    }
-
-    #[test]
-    fn merge_boundary_values() {
-        assert_eq!(
-            decide_merge(u32::MAX, u32::MAX - 1),
-            MergeAction::Push(u32::MAX)
-        );
-        assert_eq!(
-            decide_merge(u32::MAX - 1, u32::MAX),
-            MergeAction::Pull(u32::MAX)
-        );
-        assert_eq!(decide_merge(u32::MAX, u32::MAX), MergeAction::NoOp);
-    }
-
-    #[test]
-    fn mal_status_transitions_are_forward_only_and_progress_driven() {
-        assert_eq!(
-            desired_status(MalListStatus::PlanToWatch, 1, 12, false),
-            Some(MalListStatus::Watching)
-        );
-        assert_eq!(
-            desired_status(MalListStatus::Watching, 12, 12, false),
-            Some(MalListStatus::Completed)
-        );
-        assert_eq!(
-            desired_status(MalListStatus::PlanToWatch, 12, 12, false),
-            Some(MalListStatus::Completed),
-            "a fully watched planned title should not require two sync runs"
-        );
-        assert_eq!(
-            desired_status(MalListStatus::Watching, 3, 0, true),
-            Some(MalListStatus::Completed),
-            "Tsuzuki's confirmed-finale signal works when MAL's total is unknown"
-        );
-
-        for status in [
-            MalListStatus::OnHold,
-            MalListStatus::Dropped,
-            MalListStatus::Completed,
-            MalListStatus::Unknown,
-        ] {
-            assert_eq!(desired_status(status, 12, 12, true), None);
-        }
-        assert_eq!(
-            desired_status(MalListStatus::PlanToWatch, 0, 12, false),
-            None,
-            "zero progress must not move a planned title to Watching"
-        );
-
-        let date = "2026-09-23";
-        assert_eq!(
-            transition_dates(
-                MalListStatus::PlanToWatch,
-                Some(MalListStatus::Watching),
-                date
-            ),
-            (Some(date), None)
-        );
-        assert_eq!(
-            transition_dates(
-                MalListStatus::Watching,
-                Some(MalListStatus::Completed),
-                date
-            ),
-            (None, Some(date))
-        );
-        assert_eq!(
-            transition_dates(
-                MalListStatus::PlanToWatch,
-                Some(MalListStatus::Completed),
-                date
-            ),
-            (Some(date), Some(date))
-        );
-        assert_eq!(
-            transition_dates(MalListStatus::Watching, None, date),
-            (None, None),
-            "dates must remain untouched without a status transition"
-        );
-    }
-
-    // --- local_effective_episode: mal_episode_awareness participates as "local" ---
-
-    fn base_record() -> SeriesRecord {
-        SeriesRecord {
-            root: "~/Anime".to_string(),
-            name: "One Piece".to_string(),
-            status: Status::InProgress,
-            current_relative_path: "One Piece/ep09.mkv".to_string(),
-            position_seconds: 100.0,
-            episode_number: Some(9),
-            updated_at: 1,
-            mal_episode_awareness: None,
-            season_number: None,
-        }
-    }
-
-    #[test]
-    fn local_effective_uses_episode_number_minus_one_when_no_prior_mal_awareness() {
-        // base_record's cursor is episode 9, still being watched: 8 watched.
-        let record = base_record();
-        assert_eq!(local_effective_episode(&record), 8);
-    }
-
-    #[test]
-    fn local_effective_uses_the_higher_of_episode_number_minus_one_and_mal_awareness() {
-        let mut record = base_record();
-        record.mal_episode_awareness = Some(20);
-        assert_eq!(
-            local_effective_episode(&record),
-            20,
-            "a prior MAL-driven pull must not be forgotten just because the local file position is lower"
-        );
-    }
-
-    #[test]
-    fn local_effective_subtracts_one_for_a_paused_cursor_too() {
-        let mut record = base_record();
-        record.status = Status::Paused;
-        assert_eq!(local_effective_episode(&record), 8);
-    }
-
-    #[test]
-    fn local_effective_uses_cursor_as_is_when_completed_on_the_finale() {
-        // No next episode to advance to, so the cursor stays on the finished
-        // finale and counts as watched.
-        let mut record = base_record();
-        record.status = Status::Completed;
-        record.position_seconds = 1380.0;
-        assert_eq!(local_effective_episode(&record), 9);
-    }
-
-    #[test]
-    fn local_effective_subtracts_one_when_dropped_mid_episode_one() {
-        // A manual drop two minutes into ep1 never watched ep1.
-        let mut record = base_record();
-        record.status = Status::Dropped;
-        record.episode_number = Some(1);
-        record.position_seconds = 120.0;
-        assert_eq!(local_effective_episode(&record), 0);
-    }
-
-    #[test]
-    fn local_effective_subtracts_one_when_dropped_late_in_an_episode() {
-        // Position alone never proves the cursor episode finished.
-        let mut record = base_record();
-        record.status = Status::Dropped;
-        record.position_seconds = 1380.0;
-        assert_eq!(local_effective_episode(&record), 8);
-    }
-
-    #[test]
-    fn local_effective_subtracts_one_when_dropped_at_a_fresh_untouched_cursor() {
-        let mut record = base_record();
-        record.status = Status::Dropped;
-        record.position_seconds = 0.0;
-        assert_eq!(local_effective_episode(&record), 8);
-    }
-
-    #[test]
-    fn synced_mal_progress_advances_the_local_resume_cursor() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_dir = root.join("Shokei Shoujo no Virgin Road");
-        fs::create_dir_all(&series_dir).unwrap();
-        for episode in 1..=12 {
-            fs::File::create(series_dir.join(format!(
-                "Shokei Shoujo no Virgin Road - S01E{episode:02}.mkv"
-            )))
-            .unwrap();
-        }
-
-        let root_string = root.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths.push(root_string.clone());
-        let mut record = base_record();
-        record.root.clone_from(&root_string);
-        record.name = "Shokei Shoujo no Virgin Road".to_string();
-        record.current_relative_path =
-            format!("{}/Shokei Shoujo no Virgin Road - S01E07.mkv", record.name);
-        record.position_seconds = 600.0;
-        record.episode_number = Some(7);
-        // Awareness is 9 but the cursor stayed on 7, as an older release left it.
-        record.mal_episode_awareness = Some(9);
-        let mut state = State {
-            series: vec![record],
-            mal_links: Vec::new(),
-        };
-
-        let outcomes = vec![SeriesOutcome {
-            root: root_string.clone(),
-            name: "Shokei Shoujo no Virgin Road".to_string(),
-            kind: OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::NoOp,
-            },
-        }];
-        let advanced = apply_synced_progress(&config, &mut state, &outcomes, Some(dir.path()));
-        assert_eq!(
-            advanced,
-            vec![(
-                root_string.clone(),
-                "Shokei Shoujo no Virgin Road".to_string(),
-                9
-            )]
-        );
-
-        let record = state
-            .find(&root_string, "Shokei Shoujo no Virgin Road")
-            .unwrap();
-        assert_eq!(
-            record.current_relative_path,
-            "Shokei Shoujo no Virgin Road/Shokei Shoujo no Virgin Road - S01E10.mkv"
-        );
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(10));
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.mal_episode_awareness, Some(9));
-    }
-
-    #[test]
-    fn synced_mal_progress_never_moves_the_local_cursor_backward() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_dir = root.join("One Piece");
-        fs::create_dir_all(&series_dir).unwrap();
-        for episode in 1..=10 {
-            fs::File::create(series_dir.join(format!("One Piece - {episode:02}.mkv"))).unwrap();
-        }
-
-        let root_string = root.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths.push(root_string.clone());
-        let mut record = base_record();
-        record.root.clone_from(&root_string);
-        record.current_relative_path = "One Piece/One Piece - 10.mkv".to_string();
-        record.position_seconds = 500.0;
-        record.episode_number = Some(10);
-        let before = record.clone();
-        let mut state = State {
-            series: vec![record],
-            mal_links: Vec::new(),
-        };
-
-        assert!(!advance_local_cursor(
-            &config,
-            &mut state,
-            &root_string,
-            "One Piece",
-            5,
-            Some(dir.path()),
-        ));
-        assert_eq!(state.series[0], before);
-    }
-
-    #[test]
-    fn paused_and_orphaned_series_are_excluded_from_sync_targets() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        for name in ["Watching", "Local Rewatch", "Abandoned", "Finished"] {
-            fs::create_dir_all(root.join(name)).unwrap();
-        }
-        let root_string = root.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths.push(root_string.clone());
-
-        let mut in_progress = base_record();
-        in_progress.root.clone_from(&root_string);
-        in_progress.name = "Watching".to_string();
-
-        let mut paused = base_record();
-        paused.root.clone_from(&root_string);
-        paused.name = "Local Rewatch".to_string();
-        paused.status = Status::Paused;
-
-        let mut dropped = base_record();
-        dropped.root.clone_from(&root_string);
-        dropped.name = "Abandoned".to_string();
-        dropped.status = Status::Dropped;
-
-        let mut completed = base_record();
-        completed.root.clone_from(&root_string);
-        completed.name = "Finished".to_string();
-        completed.status = Status::Completed;
-
-        let mut orphaned = base_record();
-        orphaned.root.clone_from(&root_string);
-        orphaned.name = "Deleted".to_string();
-
-        let state = State {
-            series: vec![in_progress, paused, dropped, completed, orphaned],
-            mal_links: Vec::new(),
-        };
-
-        assert_eq!(
-            eligible_targets(&state, &config, Some(dir.path())),
-            vec![
-                (root_string.clone(), "Watching".to_string()),
-                (root_string, "Finished".to_string()),
-            ]
-        );
-    }
-
-    // --- Non-destructive invariant ---
-    //
-    // A stale raw episode_number (15) below established awareness (20) must
-    // never be pushed over MAL's higher count; the merge sees the effective
-    // number.
-
-    #[test]
-    fn never_pushes_a_smaller_number_when_a_stale_local_read_is_lower_than_established_awareness() {
-        let effective_local = local_effective_episode(&{
-            let mut r = base_record();
-            r.episode_number = Some(15); // stale/lower raw local read
-            r.mal_episode_awareness = Some(20); // already-established higher number
-            r
-        });
-        // Comparing the raw 15 would wrongly pull for MAL counts in 16..=19;
-        // the effective 20 pushes 20 instead.
-        assert_eq!(effective_local, 20);
-        assert_eq!(decide_merge(effective_local, 18), MergeAction::Push(20));
-        assert_eq!(decide_merge(effective_local, 20), MergeAction::NoOp);
-        assert_eq!(decide_merge(effective_local, 25), MergeAction::Pull(25));
-    }
-
-    #[test]
-    fn run_sync_never_patches_a_smaller_number_than_mal_already_has() {
-        // End-to-end: stale local 15 below MAL's 18 pulls; the fake panics on
-        // any PATCH below 18.
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"Test Anime","my_list_status":{"num_episodes_watched":18}}"#,
-        );
-
-        let mut state = State {
-            series: vec![{
-                let mut r = base_record();
-                r.episode_number = Some(15);
-                r.mal_episode_awareness = None;
-                r
-            }],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        };
-
-        let outcomes = run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        );
-
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Pull(18)
-            }
-        );
-        assert!(
-            client.patch_calls.borrow().is_empty(),
-            "must never PATCH — MAL was already ahead, so nothing may be pushed"
-        );
-        assert_eq!(
-            state
-                .find("~/Anime", "One Piece")
-                .unwrap()
-                .mal_episode_awareness,
-            Some(18)
-        );
-    }
-
-    #[test]
-    fn progressed_plan_to_watch_entry_moves_to_watching_in_the_same_patch() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"Test Anime","num_episodes":12,"my_list_status":{"status":"plan_to_watch","num_episodes_watched":0}}"#,
-        );
-
-        let mut state = State {
-            series: vec![base_record()], // cursor 9 -> 8 watched locally
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        };
-        let outcomes = run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        );
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(8)
-            }
-        );
-        assert_eq!(
-            client.patch_calls.borrow().as_slice(),
-            &[(
-                format!("{API_BASE}/anime/42/my_list_status"),
-                "num_watched_episodes=8&status=watching&start_date=2026-09-23".to_string()
-            )]
-        );
-    }
-
-    #[test]
-    fn status_only_transition_is_reported_as_a_real_remote_change() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"Test Anime","num_episodes":12,"my_list_status":{"status":"plan_to_watch","num_episodes_watched":8}}"#,
-        );
-
-        let mut state = State {
-            series: vec![base_record()], // cursor 9 -> 8 watched locally
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        };
-        let outcomes = run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        );
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::RemoteStatus(MalListStatus::Watching)
-            }
-        );
-        assert_eq!(
-            client.patch_calls.borrow()[0].1,
-            "status=watching&start_date=2026-09-23".to_string()
-        );
-    }
-
-    #[test]
-    fn reaching_mals_episode_total_moves_watching_entry_to_completed() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"Test Anime","num_episodes":12,"my_list_status":{"status":"watching","num_episodes_watched":11}}"#,
-        );
-
-        let mut record = base_record();
-        record.episode_number = Some(13); // cursor 13 -> 12 watched locally
-        let mut state = State {
-            series: vec![record],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        };
-        let outcomes = run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        );
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(12)
-            }
-        );
-        assert_eq!(
-            client.patch_calls.borrow()[0].1,
-            "num_watched_episodes=12&status=completed&finish_date=2026-09-23".to_string()
-        );
-    }
-
-    #[test]
-    fn completing_a_planned_entry_sets_both_transition_dates() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"Test Anime","num_episodes":12,"my_list_status":{"status":"plan_to_watch","num_episodes_watched":0}}"#,
-        );
-
-        let mut record = base_record();
-        record.episode_number = Some(13); // cursor 13 -> 12 watched locally
-        let mut state = State {
-            series: vec![record],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        };
-        let outcomes = run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        );
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(12)
-            }
-        );
-        assert_eq!(
-            client.patch_calls.borrow()[0].1,
-            "num_watched_episodes=12&status=completed&start_date=2026-09-23&finish_date=2026-09-23"
-        );
-    }
-
-    // --- Manual link (`sync link`) ---
-
-    #[test]
-    fn manual_link_persists_when_the_id_is_on_the_users_list() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":100,"title":"Test Anime","my_list_status":{"num_episodes_watched":3}}"#,
-        );
-
-        let mut state = State::default();
-        manual_link(&client, "token", &mut state, "~/Anime", "Monster", 100).unwrap();
-
-        assert_eq!(
-            state.find_mal_link("~/Anime", "Monster").unwrap().mal_id,
-            100
-        );
-    }
-
-    #[test]
-    fn manual_link_rejects_and_does_not_persist_an_id_not_on_the_list() {
-        // A valid MAL id with no my_list_status: not on this user's list.
-        let client = FakeClient::new();
-        client.push_status_response(200, r#"{"id":999,"title":"Some Anime"}"#);
-
-        let mut state = State::default();
-        let result = manual_link(&client, "token", &mut state, "~/Anime", "Monster", 999);
-
-        assert!(matches!(result, Err(ManualLinkError::NotOnList)));
-        assert!(
-            state.find_mal_link("~/Anime", "Monster").is_none(),
-            "an unverified id must never be persisted"
-        );
-    }
-
-    #[test]
-    fn manual_link_overwrites_an_existing_link_for_the_same_series() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":200,"title":"Test Anime","my_list_status":{"num_episodes_watched":0}}"#,
-        );
-
-        let mut state = State {
-            series: Vec::new(),
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "Monster".to_string(),
-                mal_id: 100,
-                total_episodes: None,
-            }],
-        };
-        manual_link(&client, "token", &mut state, "~/Anime", "Monster", 200).unwrap();
-
-        assert_eq!(
-            state.mal_links.len(),
-            1,
-            "must update in place, not duplicate"
-        );
-        assert_eq!(
-            state.find_mal_link("~/Anime", "Monster").unwrap().mal_id,
-            200
-        );
-    }
-
-    #[test]
-    fn manual_link_saves_the_total_episodes_mal_reports() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":100,"title":"Test Anime","num_episodes":12,"my_list_status":{"num_episodes_watched":3}}"#,
-        );
-
-        let mut state = State::default();
-        manual_link(&client, "token", &mut state, "~/Anime", "Monster", 100).unwrap();
-
-        assert_eq!(
-            state
-                .find_mal_link("~/Anime", "Monster")
-                .unwrap()
-                .total_episodes,
-            Some(12)
-        );
-    }
-
-    #[test]
-    fn relinking_to_another_id_replaces_the_old_total_even_when_mal_reports_none() {
-        for (response_total, expected) in [(r#","num_episodes":24"#, Some(24)), ("", None)] {
-            let client = FakeClient::new();
-            client.push_status_response(
-                200,
-                &format!(
-                    r#"{{"id":200,"title":"Other"{response_total},"my_list_status":{{"num_episodes_watched":0}}}}"#
-                ),
-            );
-            let mut state = State {
-                series: Vec::new(),
-                mal_links: vec![MalLink {
-                    root: "~/Anime".to_string(),
-                    name: "Monster".to_string(),
-                    mal_id: 100,
-                    total_episodes: Some(12),
-                }],
-            };
-
-            manual_link(&client, "token", &mut state, "~/Anime", "Monster", 200).unwrap();
-
-            assert_eq!(
-                state.mal_links,
-                vec![MalLink {
-                    root: "~/Anime".to_string(),
-                    name: "Monster".to_string(),
-                    mal_id: 200,
-                    total_episodes: expected,
-                }]
-            );
-        }
-    }
-
-    #[test]
-    fn run_sync_saves_the_total_when_it_auto_links_and_clears_it_when_mal_reports_zero() {
-        for (num_episodes, expected) in [(12, Some(12)), (0, None)] {
-            let client = FakeClient::new();
-            client.push_list_response(
-                200,
-                &format!(
-                    r#"{{"data":[{{"node":{{"id":7,"title":"One Piece","num_episodes":{num_episodes},"alternative_titles":{{"en":"","ja":"","synonyms":[]}}}},"list_status":{{"status":"watching","num_episodes_watched":3}}}}]}}"#
-                ),
-            );
-            let mut state = State {
-                series: vec![base_record()],
-                mal_links: Vec::new(),
-            };
-
-            run_sync(
-                &client,
-                "token",
-                &mut state,
-                &[("~/Anime".to_string(), "One Piece".to_string())],
-                Duration::ZERO,
-                TEST_FUZZY_MATCH_THRESHOLD,
-            );
-
-            assert_eq!(
-                state
-                    .find_mal_link("~/Anime", "One Piece")
-                    .unwrap()
-                    .total_episodes,
-                expected,
-                "num_episodes {num_episodes}"
-            );
-        }
-    }
-
-    #[test]
-    fn run_sync_refreshes_the_total_of_an_already_linked_series() {
-        // A show that was airing (no total) now reports 24; another reports 0 again.
-        for (previous, response, expected) in [(None, 24, Some(24)), (Some(12), 0, None)] {
-            let client = FakeClient::new();
-            client.push_status_response(
-                200,
-                &format!(
-                    r#"{{"id":42,"title":"Test Anime","num_episodes":{response},"my_list_status":{{"num_episodes_watched":3}}}}"#
-                ),
-            );
-            let mut state = State {
-                series: vec![base_record()],
-                mal_links: vec![MalLink {
-                    root: "~/Anime".to_string(),
-                    name: "One Piece".to_string(),
-                    mal_id: 42,
-                    total_episodes: previous,
-                }],
-            };
-
-            run_sync(
-                &client,
-                "token",
-                &mut state,
-                &[("~/Anime".to_string(), "One Piece".to_string())],
-                Duration::ZERO,
-                TEST_FUZZY_MATCH_THRESHOLD,
-            );
-
-            assert_eq!(
-                state
-                    .find_mal_link("~/Anime", "One Piece")
-                    .unwrap()
-                    .total_episodes,
-                expected
-            );
-        }
-    }
-
-    // --- run_sync: no-match / empty-list outcomes ---
-
-    #[test]
-    fn run_sync_reports_no_exact_match_with_no_suggestion_when_nothing_clears_the_threshold() {
-        let client = FakeClient::new();
-        // "One Piece" vs "One Piece Special" scores ~0.53, under the
-        // threshold, so no suggestion is shown.
-        client.push_list_response(
-            200,
-            r#"{"data":[{"node":{"id":5,"title":"One Piece Special","alternative_titles":{"en":"","ja":"","synonyms":[]},"my_list_status":{"num_episodes_watched":0}}}]}"#,
-        );
-
-        let mut state = State {
-            series: vec![base_record()],
-            mal_links: Vec::new(),
-        };
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 1);
-        match &outcomes[0].kind {
-            OutcomeKind::NoExactMatch { suggestion } => {
-                assert_eq!(*suggestion, None, "a weak candidate must not be suggested")
-            }
-            other => panic!("expected NoExactMatch, got {other:?}"),
-        }
-        assert!(state.find_mal_link("~/Anime", "One Piece").is_none());
-    }
-
-    #[test]
-    fn run_sync_reports_no_exact_match_with_a_confident_suggestion() {
-        let client = FakeClient::new();
-        // "One Piece" vs "One Piece!" scores 0.9, above the 0.8 threshold.
-        client.push_list_response(
-            200,
-            r#"{"data":[{"node":{"id":5,"title":"One Piece!","alternative_titles":{"en":"","ja":"","synonyms":[]},"my_list_status":{"num_episodes_watched":0}}}]}"#,
-        );
-
-        let mut state = State {
-            series: vec![base_record()],
-            mal_links: Vec::new(),
-        };
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 1);
-        match &outcomes[0].kind {
-            OutcomeKind::NoExactMatch { suggestion } => {
-                let suggestion = suggestion
-                    .as_ref()
-                    .expect("expected a confident suggestion");
-                assert_eq!(suggestion.mal_id, 5);
-                assert_eq!(suggestion.title, "One Piece!");
-            }
-            other => panic!("expected NoExactMatch, got {other:?}"),
-        }
-        // A suggestion never auto-links; `sync link` is still required.
-        assert!(state.find_mal_link("~/Anime", "One Piece").is_none());
-    }
-
-    #[test]
-    fn run_sync_reports_empty_list_plainly() {
-        let client = FakeClient::new();
-        client.push_list_response(200, r#"{"data":[]}"#);
-
-        let mut state = State {
-            series: vec![base_record()],
-            mal_links: Vec::new(),
-        };
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].kind, OutcomeKind::EmptyList);
-    }
-
-    // --- run_sync: auto-linking + immediate merge from the same list fetch ---
-
-    #[test]
-    fn run_sync_auto_links_on_exact_match_and_merges_without_a_second_lookup() {
-        let client = FakeClient::new();
-        client.push_list_response(
-            200,
-            r#"{"data":[{"node":{"id":7,"title":"One Piece","num_episodes":12,"alternative_titles":{"en":"","ja":"","synonyms":[]}},"list_status":{"status":"watching","num_episodes_watched":3}}]}"#,
-        );
-
-        let mut record = base_record();
-        record.episode_number = Some(9); // cursor 9, still in progress -> watched 8, ahead of MAL's 3
-        let mut state = State {
-            series: vec![record],
-            mal_links: Vec::new(),
-        };
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 7,
-                action: MergeAction::Push(8)
-            }
-        );
-        assert_eq!(
-            state.find_mal_link("~/Anime", "One Piece").unwrap().mal_id,
-            7
-        );
-        // Only the list fetch; no per-anime GET for a series linked this run.
-        assert_eq!(client.get_calls.borrow().len(), 1);
-        assert_eq!(client.patch_calls.borrow().len(), 1);
-    }
-
-    // --- Partial-failure continuation ---
-
-    #[test]
-    fn one_series_failing_does_not_abort_or_corrupt_the_rest_of_the_run() {
-        let client = FakeClient::new();
-        // Both linked. The status lookup for id 1 fails; id 2 succeeds.
-        client.push_status_response(500, "boom");
-        client.push_status_response(
-            200,
-            r#"{"id":2,"title":"Test Anime","my_list_status":{"num_episodes_watched":50}}"#,
-        );
-
-        let mut first = base_record();
-        first.name = "Failing Show".to_string();
-        first.episode_number = Some(5);
-        let mut second = base_record();
-        second.name = "Working Show".to_string();
-        second.episode_number = Some(5);
-
-        let mut state = State {
-            series: vec![first, second],
-            mal_links: vec![
-                MalLink {
-                    root: "~/Anime".to_string(),
-                    name: "Failing Show".to_string(),
-                    mal_id: 1,
-                    total_episodes: None,
-                },
-                MalLink {
-                    root: "~/Anime".to_string(),
-                    name: "Working Show".to_string(),
-                    mal_id: 2,
-                    total_episodes: None,
-                },
-            ],
-        };
-
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[
-                ("~/Anime".to_string(), "Failing Show".to_string()),
-                ("~/Anime".to_string(), "Working Show".to_string()),
-            ],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(
-            outcomes.len(),
-            2,
-            "both series must be reported, not just the successful one"
-        );
-        assert!(matches!(outcomes[0].kind, OutcomeKind::Failed(_)));
-        assert_eq!(
-            outcomes[1].kind,
-            OutcomeKind::Merged {
-                mal_id: 2,
-                action: MergeAction::Pull(50)
-            }
-        );
-
-        // The failing series' state is untouched.
-        let failing = state.find("~/Anime", "Failing Show").unwrap();
-        assert_eq!(failing.mal_episode_awareness, None);
-        // The working series persisted its result.
-        let working = state.find("~/Anime", "Working Show").unwrap();
-        assert_eq!(working.mal_episode_awareness, Some(50));
-    }
-
-    fn two_linked_series_state() -> State {
-        let mut first = base_record();
-        first.name = "Show A".to_string();
-        let mut second = base_record();
-        second.name = "Show B".to_string();
-        let mut third = base_record();
-        third.name = "Show C".to_string();
-        State {
-            series: vec![first, second, third],
-            mal_links: ["Show A", "Show B", "Show C"]
-                .iter()
-                .zip(1..)
-                .map(|(name, mal_id)| MalLink {
-                    root: "~/Anime".to_string(),
-                    name: name.to_string(),
-                    mal_id,
-                    total_episodes: None,
-                })
-                .collect(),
-        }
-    }
-
-    fn targets_abc() -> Vec<(String, String)> {
-        ["Show A", "Show B", "Show C"]
-            .iter()
-            .map(|n| ("~/Anime".to_string(), n.to_string()))
-            .collect()
-    }
-
-    #[test]
-    fn run_sync_transport_error_stops_run_and_skips_remaining_series() {
-        let client = FakeClient::new();
-        client.offline_when_empty.set(true);
-        client.push_status_response(
-            200,
-            r#"{"id":1,"title":"T","my_list_status":{"num_episodes_watched":0}}"#,
-        );
-        let mut state = two_linked_series_state();
-
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &targets_abc(),
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(
-            outcomes
-                .iter()
-                .map(|o| (o.name.as_str(), o.kind.clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    "Show A",
-                    OutcomeKind::Merged {
-                        mal_id: 1,
-                        action: MergeAction::Push(8)
-                    }
-                ),
-                (
-                    "Show B",
-                    OutcomeKind::Unreachable(
-                        "no internet connection (DNS lookup failed)".to_string()
-                    )
-                ),
-            ]
-        );
-        assert_eq!(
-            client.get_calls.borrow().len(),
-            2,
-            "Show C must not be attempted"
-        );
-    }
-
-    #[test]
-    fn run_sync_list_fetch_transport_error_stops_before_any_series() {
-        let client = FakeClient::new();
-        client.offline_when_empty.set(true);
-        let mut state = two_linked_series_state();
-        state.mal_links.truncate(1); // Show B and C unlinked -> list needed
-
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &targets_abc(),
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(
-            outcomes,
-            vec![SeriesOutcome {
-                root: "~/Anime".to_string(),
-                name: "Show A".to_string(),
-                kind: OutcomeKind::Unreachable(
-                    "no internet connection (DNS lookup failed)".to_string()
-                ),
-            }]
-        );
-        assert_eq!(client.get_calls.borrow().len(), 1);
-    }
-
-    #[test]
-    fn run_sync_rejected_response_still_continues_to_later_series() {
-        let client = FakeClient::new();
-        client.push_status_response(500, "boom");
-        client.push_status_response(500, "boom");
-        client.push_status_response(500, "boom");
-        let mut state = two_linked_series_state();
-
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &targets_abc(),
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 3);
-        assert!(
-            outcomes
-                .iter()
-                .all(|o| matches!(o.kind, OutcomeKind::Failed(_)))
-        );
-    }
-
-    #[test]
-    fn list_fetch_failure_fails_every_unlinked_series_but_never_touches_already_linked_ones() {
-        let client = FakeClient::new();
-        client.push_list_response(500, "server error");
-        client.push_status_response(
-            200,
-            r#"{"id":9,"title":"Test Anime","my_list_status":{"num_episodes_watched":7}}"#,
-        );
-
-        let mut unlinked = base_record();
-        unlinked.name = "Unlinked Show".to_string();
-        let mut linked = base_record();
-        linked.name = "Linked Show".to_string();
-        linked.episode_number = Some(2); // local behind MAL's 7 -> Pull
-
-        let mut state = State {
-            series: vec![unlinked, linked],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "Linked Show".to_string(),
-                mal_id: 9,
-                total_episodes: None,
-            }],
-        };
-
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[
-                ("~/Anime".to_string(), "Unlinked Show".to_string()),
-                ("~/Anime".to_string(), "Linked Show".to_string()),
-            ],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(outcomes.len(), 2);
-        assert!(matches!(outcomes[0].kind, OutcomeKind::Failed(_)));
-        assert_eq!(
-            outcomes[1].kind,
-            OutcomeKind::Merged {
-                mal_id: 9,
-                action: MergeAction::Pull(7)
-            }
-        );
-        assert!(state.find_mal_link("~/Anime", "Unlinked Show").is_none());
-        assert_eq!(
-            state
-                .find("~/Anime", "Linked Show")
-                .unwrap()
-                .mal_episode_awareness,
-            Some(7)
-        );
-    }
-
-    #[test]
-    fn a_genuine_noop_merge_touches_no_state_at_all() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":3,"title":"Test Anime","my_list_status":{"num_episodes_watched":9}}"#,
-        );
-
-        let mut record = base_record();
-        record.episode_number = Some(10); // cursor 10, still in progress -> watched 9
-        record.mal_episode_awareness = Some(3); // irrelevant: max(9,3) == 9 == mal
-        let before = record.clone();
-        let mut state = State {
-            series: vec![record],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 3,
-                total_episodes: None,
-            }],
-        };
-
-        run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-
-        assert_eq!(
-            state.find("~/Anime", "One Piece").unwrap(),
-            &before,
-            "a no-op merge must leave the record byte-for-byte unchanged, including updated_at"
-        );
-        assert!(client.patch_calls.borrow().is_empty());
-    }
-
-    #[test]
-    fn run_sync_on_empty_targets_makes_no_network_call_at_all() {
-        let client = FakeClient::new();
-        let mut state = State::default();
-        let outcomes = run_sync(
-            &client,
-            "token",
-            &mut state,
-            &[],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-        );
-        assert!(outcomes.is_empty());
-        assert!(client.get_calls.borrow().is_empty());
-    }
-
-    fn run_one_linked(client: &FakeClient, state: &mut State) -> Vec<SeriesOutcome> {
-        run_sync_on_date(
-            client,
-            "token",
-            state,
-            &[("~/Anime".to_string(), "One Piece".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
-        )
-    }
-
-    fn linked_state(record: SeriesRecord) -> State {
-        State {
-            series: vec![record],
-            mal_links: vec![MalLink {
-                root: "~/Anime".to_string(),
-                name: "One Piece".to_string(),
-                mal_id: 42,
-                total_episodes: None,
-            }],
-        }
-    }
-
-    fn one_patch(body: &str) -> Vec<(String, String)> {
-        vec![(
-            format!("{API_BASE}/anime/42/my_list_status"),
-            body.to_string(),
-        )]
-    }
-
-    #[test]
-    fn run_sync_stale_cursor_below_awareness_pushes_awareness_not_cursor_minus_one() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"T","my_list_status":{"status":"watching","num_episodes_watched":18}}"#,
-        );
-        let mut record = base_record();
-        record.episode_number = Some(15);
-        record.mal_episode_awareness = Some(20);
-        let mut state = linked_state(record);
-
-        let outcomes = run_one_linked(&client, &mut state);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(20)
-            }
-        );
-        assert_eq!(
-            *client.patch_calls.borrow(),
-            one_patch("num_watched_episodes=20")
-        );
-        assert_eq!(state.series[0].mal_episode_awareness, Some(20));
-    }
-
-    #[test]
-    fn run_sync_completed_finale_pushes_cursor_and_completes_the_mal_entry() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"T","my_list_status":{"status":"watching","num_episodes_watched":5}}"#,
-        );
-        let mut record = base_record();
-        record.status = Status::Completed;
-        record.episode_number = Some(12);
-        record.position_seconds = 1400.0;
-        let mut state = linked_state(record);
-
-        let outcomes = run_one_linked(&client, &mut state);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(12)
-            }
-        );
-        assert_eq!(
-            *client.patch_calls.borrow(),
-            one_patch("num_watched_episodes=12&status=completed&finish_date=2026-09-23")
-        );
-        assert_eq!(state.series[0].mal_episode_awareness, Some(12));
-    }
-
-    #[test]
-    fn run_sync_dropped_mid_episode_one_never_completes_or_pushes_to_mal() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"T","num_episodes":12,"my_list_status":{"status":"plan_to_watch","num_episodes_watched":0}}"#,
-        );
-        let mut record = base_record();
-        record.status = Status::Dropped;
-        record.episode_number = Some(1);
-        record.position_seconds = 120.0;
-        let mut state = linked_state(record);
-
-        let outcomes = run_one_linked(&client, &mut state);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::NoOp
-            }
-        );
-        assert_eq!(*client.patch_calls.borrow(), Vec::new());
-    }
-
-    #[test]
-    fn run_sync_rejected_patch_leaves_awareness_unset_and_retry_pushes_same_number() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"T","my_list_status":{"status":"watching","num_episodes_watched":18}}"#,
-        );
-        client.patch_status.set(500);
-        let mut record = base_record();
-        record.episode_number = Some(21);
-        let mut state = linked_state(record.clone());
-
-        let outcomes = run_one_linked(&client, &mut state);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Failed("MyAnimeList rejected the request: HTTP 500: {}".to_string())
-        );
-        assert_eq!(state.series[0], record);
-
-        client.push_status_response(
-            200,
-            r#"{"id":42,"title":"T","my_list_status":{"status":"watching","num_episodes_watched":18}}"#,
-        );
-        client.patch_status.set(200);
-        let outcomes = run_one_linked(&client, &mut state);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 42,
-                action: MergeAction::Push(20)
-            }
-        );
-        assert_eq!(
-            *client.patch_calls.borrow(),
-            [
-                one_patch("num_watched_episodes=20")[0].clone(),
-                one_patch("num_watched_episodes=20")[0].clone()
-            ]
-        );
-        assert_eq!(state.series[0].mal_episode_awareness, Some(20));
-    }
-
-    #[test]
-    fn desired_status_unfinished_progress_only_moves_plan_to_watch_forward() {
-        assert_eq!(
-            desired_status(MalListStatus::PlanToWatch, 3, 12, false),
-            Some(MalListStatus::Watching)
-        );
-        for status in [
-            MalListStatus::Watching,
-            MalListStatus::OnHold,
-            MalListStatus::Dropped,
-            MalListStatus::Completed,
-            MalListStatus::Unknown,
-        ] {
-            assert_eq!(desired_status(status, 3, 12, false), None, "{status:?}");
-        }
-    }
-
-    #[test]
-    fn desired_status_watched_count_reaching_or_passing_total_completes() {
-        assert_eq!(desired_status(MalListStatus::Watching, 11, 12, false), None);
-        assert_eq!(
-            desired_status(MalListStatus::Watching, 12, 12, false),
-            Some(MalListStatus::Completed)
-        );
-        assert_eq!(
-            desired_status(MalListStatus::Watching, 13, 12, false),
-            Some(MalListStatus::Completed)
-        );
-    }
+    const THRESHOLD: f64 = 0.8;
+    const DATE: &str = "2026-09-23";
+    const ANIME: &str = "~/Anime";
 
     // --- Fakeable HTTP client for this module's own tests ---
 
@@ -2699,10 +1158,41 @@ mod tests {
         }
     }
 
-    // --- Status-matrix / incidental-field guards ---
+    // --- fixtures ---
 
-    /// Every `Status`, with a wildcard-free `match` so a new variant fails
-    /// to compile until it is added here and given an expectation below.
+    fn base_record() -> SeriesRecord {
+        SeriesRecord {
+            root: ANIME.to_string(),
+            name: "One Piece".to_string(),
+            status: Status::InProgress,
+            current_relative_path: "One Piece/ep09.mkv".to_string(),
+            position_seconds: 100.0,
+            episode_number: Some(9),
+            updated_at: 1,
+            mal_episode_awareness: None,
+            season_number: None,
+        }
+    }
+
+    fn record_with(status: Status, cursor: u32, position_seconds: f64) -> SeriesRecord {
+        SeriesRecord {
+            status,
+            episode_number: Some(cursor),
+            position_seconds,
+            ..base_record()
+        }
+    }
+
+    /// An in-progress `One Piece` record at `cursor` with the given awareness.
+    fn rec(status: Status, cursor: u32, awareness: Option<u32>) -> SeriesRecord {
+        SeriesRecord {
+            mal_episode_awareness: awareness,
+            ..record_with(status, cursor, 100.0)
+        }
+    }
+
+    /// Every `Status`, with a wildcard-free `match` so a new variant fails to
+    /// compile until it is added here and given an expectation below.
     fn all_statuses() -> [Status; 4] {
         fn guard(status: Status) {
             match status {
@@ -2719,20 +1209,257 @@ mod tests {
         all
     }
 
-    fn record_with(status: Status, cursor: u32, position_seconds: f64) -> SeriesRecord {
-        SeriesRecord {
-            status,
-            episode_number: Some(cursor),
-            position_seconds,
-            ..base_record()
-        }
-    }
-
     const IRRELEVANT_POSITIONS: [f64; 4] = [0.0, 1.0, 120.0, 1380.0];
     const CURSORS: [u32; 3] = [1, 5, 12];
 
+    fn link(name: &str, mal_id: u32, total_episodes: Option<u32>) -> MalLink {
+        MalLink {
+            root: ANIME.to_string(),
+            name: name.to_string(),
+            mal_id,
+            total_episodes,
+        }
+    }
+
+    fn state_of(series: Vec<SeriesRecord>, mal_links: Vec<MalLink>) -> State {
+        State { series, mal_links }
+    }
+
+    fn linked_state(record: SeriesRecord) -> State {
+        state_of(vec![record], vec![link("One Piece", 42, None)])
+    }
+
+    fn target(name: &str) -> (String, String) {
+        (ANIME.to_string(), name.to_string())
+    }
+
+    /// Shows A, B and C, each linked (ids 1 to 3) with cursor 9.
+    fn three_linked() -> State {
+        let names = ["Show A", "Show B", "Show C"];
+        state_of(
+            names
+                .map(|name| SeriesRecord {
+                    name: name.to_string(),
+                    ..base_record()
+                })
+                .to_vec(),
+            names
+                .iter()
+                .zip(1..)
+                .map(|(n, id)| link(n, id, None))
+                .collect(),
+        )
+    }
+
+    /// `GET /anime/{id}` as MAL returns it.
+    fn status_json(id: u32, status: &str, watched: u32, total: Option<u32>) -> String {
+        let total = total.map_or(String::new(), |t| format!(r#","num_episodes":{t}"#));
+        format!(
+            r#"{{"id":{id},"title":"T"{total},"my_list_status":{{"status":"{status}","num_episodes_watched":{watched}}}}}"#
+        )
+    }
+
+    /// The one-entry `GET /users/@me/animelist` page.
+    fn list_json(title: &str, id: u32, watched: u32, total: u32) -> String {
+        format!(
+            r#"{{"data":[{{"node":{{"id":{id},"title":"{title}","num_episodes":{total},"alternative_titles":{{"en":"","ja":"","synonyms":[]}}}},"list_status":{{"status":"watching","num_episodes_watched":{watched}}}}}]}}"#
+        )
+    }
+
+    fn run_all(
+        client: &FakeClient,
+        state: &mut State,
+        targets: &[(String, String)],
+    ) -> Vec<SeriesOutcome> {
+        run_sync_on_date(
+            client,
+            "token",
+            state,
+            targets,
+            Duration::ZERO,
+            THRESHOLD,
+            DATE,
+        )
+    }
+
+    fn run_one_linked(client: &FakeClient, state: &mut State) -> Vec<SeriesOutcome> {
+        run_all(client, state, &[target("One Piece")])
+    }
+
+    fn merged(mal_id: u32, action: MergeAction) -> OutcomeKind {
+        OutcomeKind::Merged { mal_id, action }
+    }
+
+    fn patch(mal_id: u32, body: &str) -> (String, String) {
+        (
+            format!("{API_BASE}/anime/{mal_id}/my_list_status"),
+            body.to_string(),
+        )
+    }
+
+    fn pushed_count(body: &str) -> Option<u32> {
+        let rest = body.strip_prefix("num_watched_episodes=")?;
+        rest.split('&').next()?.parse().ok()
+    }
+
+    // --- titles ---
+
+    fn entry(id: u32, main: &str, en: &str, ja: &str, synonyms: &[&str]) -> AnimeListEntry {
+        AnimeListEntry {
+            id,
+            titles: AnimeTitles {
+                main: main.to_string(),
+                en: en.to_string(),
+                ja: ja.to_string(),
+                synonyms: synonyms.iter().map(|s| s.to_string()).collect(),
+            },
+            num_episodes_watched: 0,
+            num_episodes: 0,
+            status: MalListStatus::Unknown,
+        }
+    }
+
     #[test]
-    fn local_effective_episode_ignores_position_seconds_for_every_status() {
+    fn normalize_title_strips_brackets_case_and_whitespace_and_survives_stray_brackets() {
+        let cases = [
+            ("One Piece", "one piece"),
+            ("  One   Piece  ", "one piece"),
+            ("ONE PIECE", "one piece"),
+            ("One Piece (1999)", "one piece"),
+            ("[SubsPlease] One Piece", "one piece"),
+            ("One Piece {TV}", "one piece"),
+            ("One (nested (deep) stuff) Piece", "one piece"),
+            ("One Piece)", "one piece"),
+            ("(One Piece", ""),
+        ];
+        for (raw, expected) in cases {
+            assert_eq!(normalize_title(raw), expected, "{raw}");
+        }
+    }
+
+    #[test]
+    fn find_exact_match_matches_any_title_form_and_never_guesses() {
+        let entries = [
+            entry(1, "One Piece", "", "ワンピース", &[]),
+            entry(2, "Shingeki no Kyojin", "Attack on Titan", "", &[]),
+            entry(3, "Cowboy Bebop", "", "", &["Kaubōi Bibappu"]),
+        ];
+        let cases: [(&str, Option<u32>); 8] = [
+            ("  ONE piece ", Some(1)),
+            ("[Erai-raws] One Piece (2023)", Some(1)),
+            ("ワンピース", Some(1)),
+            ("Attack on Titan", Some(2)),
+            ("Kaubōi Bibappu", Some(3)),
+            ("One Piece: Special", None),
+            ("Two Piece", None),
+            ("", None),
+        ];
+        for (local, expected) in cases {
+            assert_eq!(
+                find_exact_match(local, &entries).map(|e| e.id),
+                expected,
+                "{local}"
+            );
+        }
+    }
+
+    #[test]
+    fn candidates_rank_by_similarity_and_only_clear_the_threshold_inclusively() {
+        assert_eq!(title_similarity("One Piece", "one piece"), 1.0);
+
+        let entries = vec![
+            entry(1, "One Piece", "", "", &[]),
+            entry(2, "One Punch Man", "", "", &[]),
+            entry(3, "Totally Unrelated Show", "", "", &[]),
+        ];
+        let ranked = rank_candidates("One Piece:", &entries, 2);
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].mal_id, 1);
+        assert!(ranked[0].similarity > ranked[1].similarity);
+
+        // 1 edit in 5 chars is exactly 0.8: it passes a threshold of 0.8.
+        assert_eq!(title_similarity("abcd", "abcde"), 0.8);
+        let cases: [(&str, &str, bool); 3] = [
+            ("Totally Unrelated Show", "One Piece", false),
+            ("One Piece!", "One Piece", true),
+            ("abcde", "abcd", true),
+        ];
+        for (title, local, suggested) in cases {
+            let best = best_candidate(local, &[entry(1, title, "", "", &[])], 0.8);
+            assert_eq!(best.is_some(), suggested, "{title}");
+        }
+    }
+
+    // --- merge decisions ---
+
+    #[test]
+    fn decide_merge_pushes_the_higher_side_and_ignores_a_tie() {
+        let cases = [
+            (10, 5, MergeAction::Push(10)),
+            (1, 0, MergeAction::Push(1)),
+            (5, 10, MergeAction::Pull(10)),
+            (0, 1, MergeAction::Pull(1)),
+            (0, 0, MergeAction::NoOp),
+            (42, 42, MergeAction::NoOp),
+            (u32::MAX, u32::MAX - 1, MergeAction::Push(u32::MAX)),
+            (u32::MAX - 1, u32::MAX, MergeAction::Pull(u32::MAX)),
+            (u32::MAX, u32::MAX, MergeAction::NoOp),
+        ];
+        for (local, mal, expected) in cases {
+            assert_eq!(decide_merge(local, mal), expected, "{local} vs {mal}");
+        }
+    }
+
+    #[test]
+    fn mal_status_moves_forward_only_and_stamps_the_dates_it_crosses() {
+        use MalListStatus::{Completed, Dropped, OnHold, PlanToWatch, Unknown, Watching};
+        // (current, watched, total, confirmed finale) -> desired
+        let cases = [
+            (PlanToWatch, 1, 12, false, Some(Watching)),
+            (PlanToWatch, 3, 12, false, Some(Watching)),
+            (PlanToWatch, 0, 12, false, None),
+            (Watching, 11, 12, false, None),
+            (Watching, 12, 12, false, Some(Completed)),
+            (Watching, 13, 12, false, Some(Completed)),
+            (PlanToWatch, 12, 12, false, Some(Completed)),
+            // The finale signal works when MAL's total is unknown.
+            (Watching, 3, 0, true, Some(Completed)),
+            (Watching, 3, 12, false, None),
+            (OnHold, 12, 12, true, None),
+            (Dropped, 12, 12, true, None),
+            (Completed, 12, 12, true, None),
+            (Unknown, 12, 12, true, None),
+            (OnHold, 3, 12, false, None),
+            (Dropped, 3, 12, false, None),
+        ];
+        for (current, watched, total, finale, expected) in cases {
+            assert_eq!(
+                desired_status(current, watched, total, finale),
+                expected,
+                "{current:?} {watched}/{total} finale={finale}"
+            );
+        }
+
+        let dates = [
+            (PlanToWatch, Some(Watching), (Some(DATE), None)),
+            (Watching, Some(Completed), (None, Some(DATE))),
+            (PlanToWatch, Some(Completed), (Some(DATE), Some(DATE))),
+            (Watching, None, (None, None)),
+        ];
+        for (from, to, expected) in dates {
+            assert_eq!(
+                transition_dates(from, to, DATE),
+                expected,
+                "{from:?} -> {to:?}"
+            );
+        }
+    }
+
+    // --- what counts as locally watched ---
+
+    #[test]
+    fn local_effective_episode_follows_status_cursor_and_mal_awareness() {
+        // Position never matters; only a completed finale counts its own cursor.
         for status in all_statuses() {
             for cursor in CURSORS {
                 let expected = match status {
@@ -2748,213 +1475,152 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn eligible_targets_by_status_matches_the_hand_written_table() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(root.join("One Piece")).unwrap();
-        let root_string = root.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths.push(root_string.clone());
-
-        for status in all_statuses() {
-            let expected = match status {
-                Status::InProgress | Status::Completed => true,
-                Status::Paused | Status::Dropped => false,
-            };
-            let mut record = record_with(status, 3, 120.0);
-            record.root.clone_from(&root_string);
-            let state = State {
-                series: vec![record],
-                mal_links: Vec::new(),
-            };
-            assert_eq!(
-                !eligible_targets(&state, &config, Some(dir.path())).is_empty(),
-                expected,
-                "{status:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn eligible_targets_skip_sync_excluded_series_and_roots_at_every_status() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let movies = dir.path().join("Movies");
-        for series in [
-            anime.join("Monster"),
-            anime.join("Naruto"),
-            movies.join("Monster"),
-        ] {
-            fs::create_dir_all(series).unwrap();
-        }
-        let anime_s = anime.to_string_lossy().into_owned();
-        let movies_s = movies.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths = vec![anime_s.clone(), movies_s.clone()];
-        add_sync_exclusion(&mut config, &anime_s, Some("Monster"));
-        add_sync_exclusion(&mut config, &movies_s, None);
-
-        for status in all_statuses() {
-            let records = [
-                (&anime_s, "Monster"),
-                (&anime_s, "Naruto"),
-                (&movies_s, "Monster"),
-            ]
-            .map(|(root, name)| SeriesRecord {
-                root: root.clone(),
-                name: name.to_string(),
-                ..record_with(status, 3, 120.0)
-            });
-            let state = State {
-                series: records.to_vec(),
-                mal_links: Vec::new(),
-            };
-            let expected = match status {
-                Status::InProgress | Status::Completed => {
-                    vec![(anime_s.clone(), "Naruto".to_string())]
-                }
-                Status::Paused | Status::Dropped => Vec::new(),
-            };
-            assert_eq!(
-                eligible_targets(&state, &config, Some(dir.path())),
-                expected,
-                "{status:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn is_sync_excluded_matches_by_stored_root_and_series_or_whole_root() {
-        let mut config = Config::default();
-        add_sync_exclusion(&mut config, "~/Anime", Some("Monster"));
-        add_sync_exclusion(&mut config, "~/Movies", None);
-
-        let table = [
-            ("~/Anime", "Monster", true),
-            ("~/Anime", "Naruto", false),
-            ("~/Anime/", "Monster", false),
-            ("~/Other", "Monster", false),
-            ("~/Movies", "Akira", true),
-            ("~/Movies", "Monster", true),
-            ("~/Movie", "Akira", false),
+        // A prior MAL pull is never forgotten, even rewatching from episode 1.
+        let cases = [
+            (rec(Status::InProgress, 9, None), 8),
+            (rec(Status::InProgress, 9, Some(20)), 20),
+            (rec(Status::InProgress, 15, Some(20)), 20),
+            (rec(Status::InProgress, 1, Some(12)), 12),
+            (rec(Status::Paused, 9, None), 8),
+            (rec(Status::Completed, 9, None), 9),
         ];
-        for (root, name, expected) in table {
-            assert_eq!(
-                is_sync_excluded(&config, root, name),
-                expected,
-                "{root} {name}"
-            );
+        for (record, expected) in cases {
+            assert_eq!(local_effective_episode(&record), expected, "{record:?}");
         }
     }
 
     #[test]
-    fn add_sync_exclusion_is_idempotent_and_keeps_series_and_root_entries_distinct() {
-        let mut config = Config::default();
-        assert_eq!(
-            add_sync_exclusion(&mut config, "~/Anime", Some("Monster")),
-            SyncExclusionOutcome::Added
-        );
-        assert_eq!(
-            add_sync_exclusion(&mut config, "~/Anime", Some("Monster")),
-            SyncExclusionOutcome::AlreadyExcluded
-        );
-        assert_eq!(
-            add_sync_exclusion(&mut config, "~/Anime", None),
-            SyncExclusionOutcome::Added
-        );
-        assert_eq!(
-            add_sync_exclusion(&mut config, "~/Anime", None),
-            SyncExclusionOutcome::AlreadyExcluded
-        );
-        assert_eq!(
-            config.sync_exclusions,
-            vec![
-                SyncExclusion {
-                    root: "~/Anime".to_string(),
-                    series: Some("Monster".to_string()),
-                },
-                SyncExclusion {
-                    root: "~/Anime".to_string(),
-                    series: None,
-                },
-            ]
-        );
+    fn a_stale_local_read_below_awareness_never_lowers_what_is_pushed() {
+        let effective = local_effective_episode(&rec(Status::InProgress, 15, Some(20)));
+        assert_eq!(decide_merge(effective, 18), MergeAction::Push(20));
+        assert_eq!(decide_merge(effective, 20), MergeAction::NoOp);
+        assert_eq!(decide_merge(effective, 25), MergeAction::Pull(25));
     }
 
+    // --- run_sync against a linked series ---
+
     #[test]
-    fn eligible_targets_apply_sync_exclusions_by_stored_root_under_aliased_roots() {
-        let dir = tempdir().unwrap();
-        let home = dir.path();
-        fs::create_dir_all(home.join("real/Monster")).unwrap();
-        fs::create_dir_all(home.join("real/Naruto")).unwrap();
-        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
-        fs::create_dir_all(home.join("anime/Monster")).unwrap();
-        fs::create_dir_all(home.join("anime/rewatch/Monster")).unwrap();
-
-        let real = home.join("real").to_string_lossy().into_owned();
-        let link = home.join("link").to_string_lossy().into_owned();
-        let anime = home.join("anime").to_string_lossy().into_owned();
-        let nested = home.join("anime/rewatch").to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths = vec![real.clone(), link.clone(), anime.clone(), nested.clone()];
-        // One series excluded under the symlink root, the whole nested root excluded.
-        add_sync_exclusion(&mut config, &link, Some("Monster"));
-        add_sync_exclusion(&mut config, &nested, None);
-
-        let records = [
-            (&real, "Monster"),
-            (&real, "Naruto"),
-            (&link, "Monster"),
-            (&link, "Naruto"),
-            (&anime, "Monster"),
-            (&nested, "Monster"),
-        ]
-        .map(|(root, name)| SeriesRecord {
-            root: root.clone(),
-            name: name.to_string(),
-            ..record_with(Status::InProgress, 3, 120.0)
-        });
-        let state = State {
-            series: records.to_vec(),
-            mal_links: Vec::new(),
-        };
-
-        let mut got = eligible_targets(&state, &config, Some(home));
-        got.sort();
-        let mut want = vec![
-            (real.clone(), "Monster".to_string()),
-            (real, "Naruto".to_string()),
-            (link, "Naruto".to_string()),
-            (anime, "Monster".to_string()),
+    #[allow(clippy::type_complexity)]
+    fn a_linked_series_merges_by_progress_awareness_and_status() {
+        // (label, record, MAL (status, watched, total), action, PATCH body, awareness after)
+        let cases: Vec<(
+            &str,
+            SeriesRecord,
+            (&str, u32, Option<u32>),
+            MergeAction,
+            Option<&str>,
+            Option<u32>,
+        )> = vec![
+            (
+                "MAL ahead pulls and never writes",
+                rec(Status::InProgress, 15, None),
+                ("watching", 18, None),
+                MergeAction::Pull(18),
+                None,
+                Some(18),
+            ),
+            (
+                "a planned title with progress becomes watching in the same patch",
+                rec(Status::InProgress, 9, None),
+                ("plan_to_watch", 0, Some(12)),
+                MergeAction::Push(8),
+                Some("num_watched_episodes=8&status=watching&start_date=2026-09-23"),
+                Some(8),
+            ),
+            (
+                "a status-only change is a real remote change",
+                rec(Status::InProgress, 9, None),
+                ("plan_to_watch", 8, Some(12)),
+                MergeAction::RemoteStatus(MalListStatus::Watching),
+                Some("status=watching&start_date=2026-09-23"),
+                None,
+            ),
+            (
+                "reaching MAL's total completes a watching entry",
+                rec(Status::InProgress, 13, None),
+                ("watching", 11, Some(12)),
+                MergeAction::Push(12),
+                Some("num_watched_episodes=12&status=completed&finish_date=2026-09-23"),
+                Some(12),
+            ),
+            (
+                "completing a planned entry sets both dates",
+                rec(Status::InProgress, 13, None),
+                ("plan_to_watch", 0, Some(12)),
+                MergeAction::Push(12),
+                Some(
+                    "num_watched_episodes=12&status=completed&start_date=2026-09-23&finish_date=2026-09-23",
+                ),
+                Some(12),
+            ),
+            (
+                "a stale cursor below awareness pushes the awareness",
+                rec(Status::InProgress, 15, Some(20)),
+                ("watching", 18, None),
+                MergeAction::Push(20),
+                Some("num_watched_episodes=20"),
+                Some(20),
+            ),
+            (
+                "a completed finale pushes the cursor and completes the entry",
+                rec(Status::Completed, 12, None),
+                ("watching", 5, None),
+                MergeAction::Push(12),
+                Some("num_watched_episodes=12&status=completed&finish_date=2026-09-23"),
+                Some(12),
+            ),
+            (
+                "dropped mid episode 1 never completes or pushes",
+                rec(Status::Dropped, 1, None),
+                ("plan_to_watch", 0, Some(12)),
+                MergeAction::NoOp,
+                None,
+                None,
+            ),
+            (
+                "an equal count touches nothing",
+                rec(Status::InProgress, 10, Some(3)),
+                ("watching", 9, None),
+                MergeAction::NoOp,
+                None,
+                Some(3),
+            ),
         ];
-        want.sort();
-        assert_eq!(got, want);
-    }
+        for (label, record, (mal_status, watched, total), action, body, awareness) in cases {
+            let client = FakeClient::new();
+            client.push_status_response(200, &status_json(42, mal_status, watched, total));
+            let before = record.clone();
+            let mut state = linked_state(record);
 
-    fn pushed_count(body: &str) -> Option<u32> {
-        let rest = body.strip_prefix("num_watched_episodes=")?;
-        rest.split('&').next()?.parse().ok()
+            let outcomes = run_one_linked(&client, &mut state);
+
+            assert_eq!(outcomes[0].kind, merged(42, action), "{label}");
+            let expected_patches: Vec<_> = body.map(|b| patch(42, b)).into_iter().collect();
+            assert_eq!(*client.patch_calls.borrow(), expected_patches, "{label}");
+            assert_eq!(state.series[0].mal_episode_awareness, awareness, "{label}");
+            if action == MergeAction::NoOp {
+                assert_eq!(
+                    state.series[0], before,
+                    "{label}: a no-op leaves the record as it was"
+                );
+            }
+        }
     }
 
     #[test]
-    fn sync_never_completes_or_overpushes_unless_the_record_is_completed() {
+    fn only_a_completed_record_ever_completes_or_reaches_its_cursor_on_mal() {
         let mal_states = [
-            r#"{"id":42,"title":"T","num_episodes":12,"my_list_status":{"status":"plan_to_watch","num_episodes_watched":0}}"#,
-            r#"{"id":42,"title":"T","num_episodes":12,"my_list_status":{"status":"watching","num_episodes_watched":5}}"#,
+            status_json(42, "plan_to_watch", 0, Some(12)),
+            status_json(42, "watching", 5, Some(12)),
         ];
         for status in all_statuses() {
             for cursor in CURSORS {
                 for position in IRRELEVANT_POSITIONS {
-                    for mal in mal_states {
+                    for mal in &mal_states {
                         let client = FakeClient::new();
                         client.push_status_response(200, mal);
                         let mut state = linked_state(record_with(status, cursor, position));
-
                         run_one_linked(&client, &mut state);
-
                         for (_, body) in client.patch_calls.borrow().iter() {
                             let context =
                                 format!("{status:?} cursor {cursor} pos {position}: {body}");
@@ -2967,189 +1633,642 @@ mod tests {
                 }
             }
         }
-    }
-
-    #[test]
-    fn sync_completes_the_mal_entry_for_a_completed_record_at_every_position() {
-        // Positive control: the grid above isn't vacuous.
+        // Control: a completed record does complete, at every position.
         for position in IRRELEVANT_POSITIONS {
             let client = FakeClient::new();
-            client.push_status_response(
-                200,
-                r#"{"id":42,"title":"T","num_episodes":12,"my_list_status":{"status":"watching","num_episodes_watched":5}}"#,
-            );
+            client.push_status_response(200, &mal_states[1]);
             let mut state = linked_state(record_with(Status::Completed, 12, position));
-
             run_one_linked(&client, &mut state);
-
             assert_eq!(
                 *client.patch_calls.borrow(),
-                one_patch("num_watched_episodes=12&status=completed&finish_date=2026-09-23"),
+                vec![patch(
+                    42,
+                    "num_watched_episodes=12&status=completed&finish_date=2026-09-23"
+                )],
                 "position {position}"
             );
         }
     }
 
     #[test]
-    fn a_series_dropped_by_the_real_drop_command_is_never_a_sync_target_or_pushes_ahead() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(root.join("One Piece")).unwrap();
-        let root_string = root.to_string_lossy().into_owned();
-        let mut config = Config::default();
-        config.roots.paths.push(root_string.clone());
+    fn a_rejected_patch_leaves_awareness_unset_and_a_retry_pushes_the_same_number() {
+        let client = FakeClient::new();
+        client.push_status_response(200, &status_json(42, "watching", 18, None));
+        client.patch_status.set(500);
+        let record = rec(Status::InProgress, 21, None);
+        let mut state = linked_state(record.clone());
 
-        for position in IRRELEVANT_POSITIONS {
-            let mut record = record_with(Status::InProgress, 1, position);
-            record.root.clone_from(&root_string);
-            let mut state = State {
-                series: vec![record],
-                mal_links: Vec::new(),
+        let outcomes = run_one_linked(&client, &mut state);
+        assert_eq!(
+            outcomes[0].kind,
+            OutcomeKind::Failed("MyAnimeList rejected the request: HTTP 500: {}".to_string())
+        );
+        assert_eq!(state.series[0], record);
+
+        client.push_status_response(200, &status_json(42, "watching", 18, None));
+        client.patch_status.set(200);
+        let outcomes = run_one_linked(&client, &mut state);
+        assert_eq!(outcomes[0].kind, merged(42, MergeAction::Push(20)));
+        assert_eq!(
+            *client.patch_calls.borrow(),
+            vec![patch(42, "num_watched_episodes=20"); 2]
+        );
+        assert_eq!(state.series[0].mal_episode_awareness, Some(20));
+    }
+
+    #[test]
+    fn apply_merge_result_push_records_awareness_without_touching_updated_at() {
+        // `updated_at` is the reconcile cutoff and the idle-pause clock.
+        for status in all_statuses() {
+            let mut record = rec(status, 9, None);
+            record.updated_at = 5;
+            let mut expected = record.clone();
+            expected.mal_episode_awareness = Some(12);
+            let mut state = state_of(vec![record], Vec::new());
+
+            apply_merge_result(&mut state, ANIME, "One Piece", MergeAction::Push(12));
+
+            assert_eq!(state.series[0], expected, "{status:?}");
+        }
+    }
+
+    // --- linking ---
+
+    #[test]
+    fn auto_link_needs_an_exact_title_and_never_acts_on_a_suggestion() {
+        let cases = [
+            (r#"{"data":[]}"#.to_string(), "empty list"),
+            // Scores ~0.53, under the threshold: no suggestion.
+            (list_json("One Piece Special", 5, 0, 0), "no suggestion"),
+            // Scores 0.9: suggested, but never linked.
+            (list_json("One Piece!", 5, 0, 0), "suggest 5 One Piece!"),
+        ];
+        for (body, expected) in cases {
+            let client = FakeClient::new();
+            client.push_list_response(200, &body);
+            let mut state = state_of(vec![base_record()], Vec::new());
+
+            let outcomes = run_sync(
+                &client,
+                "token",
+                &mut state,
+                &[target("One Piece")],
+                Duration::ZERO,
+                THRESHOLD,
+            );
+
+            let label = match &outcomes[0].kind {
+                OutcomeKind::EmptyList => "empty list".to_string(),
+                OutcomeKind::NoExactMatch { suggestion: None } => "no suggestion".to_string(),
+                OutcomeKind::NoExactMatch {
+                    suggestion: Some(s),
+                } => {
+                    format!("suggest {} {}", s.mal_id, s.title)
+                }
+                other => panic!("unexpected {other:?}"),
             };
-            crate::pause_drop::drop_series(&mut state, &root_string, "One Piece").unwrap();
+            assert_eq!((outcomes.len(), label.as_str()), (1, expected));
+            assert_eq!(state.mal_links, Vec::new(), "{expected}");
+        }
+    }
+
+    #[test]
+    fn an_exact_title_links_and_merges_from_the_same_list_fetch() {
+        let client = FakeClient::new();
+        client.push_list_response(200, &list_json("One Piece", 7, 3, 12));
+        let mut state = state_of(vec![base_record()], Vec::new());
+
+        let outcomes = run_sync(
+            &client,
+            "token",
+            &mut state,
+            &[target("One Piece")],
+            Duration::ZERO,
+            THRESHOLD,
+        );
+
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].kind, merged(7, MergeAction::Push(8)));
+        assert_eq!(state.mal_links, vec![link("One Piece", 7, Some(12))]);
+        // The list fetch only: no per-anime GET for a series linked this run.
+        assert_eq!(client.get_calls.borrow().len(), 1);
+        assert_eq!(client.patch_calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn the_total_follows_what_mal_reports_on_link_relink_and_every_sync() {
+        // Auto-link: saved, and 0 is stored as unknown.
+        for (reported, expected) in [(12, Some(12)), (0, None)] {
+            let client = FakeClient::new();
+            client.push_list_response(200, &list_json("One Piece", 7, 3, reported));
+            let mut state = state_of(vec![base_record()], Vec::new());
+            run_sync(
+                &client,
+                "token",
+                &mut state,
+                &[target("One Piece")],
+                Duration::ZERO,
+                THRESHOLD,
+            );
+            assert_eq!(
+                state.mal_links,
+                vec![link("One Piece", 7, expected)],
+                "linked at {reported}"
+            );
+        }
+        // An already-linked series refreshes its total.
+        for (previous, reported, expected) in [(None, 24, Some(24)), (Some(12), 0, None)] {
+            let client = FakeClient::new();
+            client.push_status_response(200, &status_json(42, "watching", 3, Some(reported)));
+            let mut state = state_of(vec![base_record()], vec![link("One Piece", 42, previous)]);
+            run_sync(
+                &client,
+                "token",
+                &mut state,
+                &[target("One Piece")],
+                Duration::ZERO,
+                THRESHOLD,
+            );
+            assert_eq!(
+                state.mal_links,
+                vec![link("One Piece", 42, expected)],
+                "{previous:?} -> {reported}"
+            );
+        }
+    }
+
+    #[test]
+    fn manual_link_persists_only_ids_on_the_users_list_and_replaces_in_place() {
+        let on_list = |id: u32, total: Option<u32>| status_json(id, "watching", 3, total);
+
+        let client = FakeClient::new();
+        client.push_status_response(200, &on_list(100, Some(12)));
+        let mut state = State::default();
+        manual_link(&client, "token", &mut state, ANIME, "Monster", 100).unwrap();
+        assert_eq!(state.mal_links, vec![link("Monster", 100, Some(12))]);
+
+        // Relinking replaces the old total, even when MAL reports none.
+        for (response, expected) in [
+            (on_list(200, Some(24)), Some(24)),
+            (on_list(200, None), None),
+        ] {
+            let client = FakeClient::new();
+            client.push_status_response(200, &response);
+            let mut state = state_of(Vec::new(), vec![link("Monster", 100, Some(12))]);
+            manual_link(&client, "token", &mut state, ANIME, "Monster", 200).unwrap();
+            assert_eq!(state.mal_links, vec![link("Monster", 200, expected)]);
+        }
+
+        // An id with no list entry is rejected and never persisted.
+        let client = FakeClient::new();
+        client.push_status_response(200, r#"{"id":999,"title":"Some Anime"}"#);
+        let mut state = State::default();
+        let result = manual_link(&client, "token", &mut state, ANIME, "Monster", 999);
+        assert!(matches!(result, Err(ManualLinkError::NotOnList)));
+        assert_eq!(state.mal_links, Vec::new());
+    }
+
+    // --- failures ---
+
+    #[test]
+    fn a_failing_series_does_not_stop_or_corrupt_the_rest_of_the_run() {
+        let client = FakeClient::new();
+        client.push_status_response(500, "boom");
+        client.push_status_response(200, &status_json(2, "watching", 50, None));
+        let mut state = three_linked();
+
+        let outcomes = run_all(&client, &mut state, &[target("Show A"), target("Show B")]);
+
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0].kind, OutcomeKind::Failed(_)));
+        assert_eq!(outcomes[1].kind, merged(2, MergeAction::Pull(50)));
+        assert_eq!(
+            state.find(ANIME, "Show A").unwrap().mal_episode_awareness,
+            None
+        );
+        assert_eq!(
+            state.find(ANIME, "Show B").unwrap().mal_episode_awareness,
+            Some(50)
+        );
+
+        // Rejected responses everywhere: every series is still reported.
+        let client = FakeClient::new();
+        (0..3).for_each(|_| client.push_status_response(500, "boom"));
+        let mut state = three_linked();
+        let all = [target("Show A"), target("Show B"), target("Show C")];
+        let outcomes = run_all(&client, &mut state, &all);
+        assert!(
+            outcomes
+                .iter()
+                .all(|o| matches!(o.kind, OutcomeKind::Failed(_)))
+        );
+        assert_eq!(outcomes.len(), 3);
+    }
+
+    #[test]
+    fn a_transport_error_stops_the_run_where_it_happens() {
+        let offline =
+            || OutcomeKind::Unreachable("no internet connection (DNS lookup failed)".to_string());
+        let all = [target("Show A"), target("Show B"), target("Show C")];
+
+        // Mid-run: Show A syncs, Show B is unreachable, Show C is never tried.
+        let client = FakeClient::new();
+        client.offline_when_empty.set(true);
+        client.push_status_response(200, &status_json(1, "watching", 0, None));
+        let mut state = three_linked();
+        let outcomes = run_all(&client, &mut state, &all);
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|o| (o.name.as_str(), o.kind.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("Show A", merged(1, MergeAction::Push(8))),
+                ("Show B", offline()),
+            ]
+        );
+        assert_eq!(client.get_calls.borrow().len(), 2);
+
+        // The list fetch itself: nothing after it is attempted.
+        let client = FakeClient::new();
+        client.offline_when_empty.set(true);
+        let mut state = three_linked();
+        state.mal_links.truncate(1);
+        let outcomes = run_all(&client, &mut state, &all);
+        assert_eq!(
+            outcomes,
+            vec![SeriesOutcome {
+                root: ANIME.to_string(),
+                name: "Show A".to_string(),
+                kind: offline(),
+            }]
+        );
+        assert_eq!(client.get_calls.borrow().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_list_fetch_fails_unlinked_series_but_still_syncs_linked_ones() {
+        let client = FakeClient::new();
+        client.push_list_response(500, "server error");
+        client.push_status_response(200, &status_json(9, "watching", 7, None));
+        let unlinked = SeriesRecord {
+            name: "Unlinked Show".to_string(),
+            ..base_record()
+        };
+        let linked = SeriesRecord {
+            name: "Linked Show".to_string(),
+            ..rec(Status::InProgress, 2, None)
+        };
+        let mut state = state_of(vec![unlinked, linked], vec![link("Linked Show", 9, None)]);
+
+        let outcomes = run_all(
+            &client,
+            &mut state,
+            &[target("Unlinked Show"), target("Linked Show")],
+        );
+
+        assert_eq!(outcomes.len(), 2);
+        assert!(matches!(outcomes[0].kind, OutcomeKind::Failed(_)));
+        assert_eq!(outcomes[1].kind, merged(9, MergeAction::Pull(7)));
+        assert_eq!(state.mal_links, vec![link("Linked Show", 9, None)]);
+        assert_eq!(
+            state
+                .find(ANIME, "Linked Show")
+                .unwrap()
+                .mal_episode_awareness,
+            Some(7)
+        );
+    }
+
+    #[test]
+    fn syncing_no_targets_makes_no_network_call() {
+        let client = FakeClient::new();
+        let outcomes = run_sync(
+            &client,
+            "token",
+            &mut State::default(),
+            &[],
+            Duration::ZERO,
+            THRESHOLD,
+        );
+        assert_eq!(outcomes, Vec::new());
+        assert_eq!(*client.get_calls.borrow(), Vec::<String>::new());
+    }
+
+    // --- which series are synced ---
+
+    /// `root/{name}` directories under a fresh temp dir, and a config tracking
+    /// `roots`.
+    fn tracked(dirs: &[&str], roots: &[&str]) -> (crate::testutil::TempDir, Config) {
+        let dir = tempdir().unwrap();
+        for d in dirs {
+            fs::create_dir_all(dir.path().join(d)).unwrap();
+        }
+        let mut config = Config::default();
+        config.roots.paths = roots
+            .iter()
+            .map(|r| dir.path().join(r).to_string_lossy().into_owned())
+            .collect();
+        (dir, config)
+    }
+
+    fn at(dir: &Path, rel: &str) -> String {
+        dir.join(rel).to_string_lossy().into_owned()
+    }
+
+    fn series_at(root: &str, name: &str, status: Status) -> SeriesRecord {
+        SeriesRecord {
+            root: root.to_string(),
+            name: name.to_string(),
+            ..record_with(status, 3, 120.0)
+        }
+    }
+
+    fn sorted(mut targets: Vec<(String, String)>) -> Vec<(String, String)> {
+        targets.sort();
+        targets
+    }
+
+    #[test]
+    fn eligible_targets_follow_status_and_skip_orphans_exclusions_and_tracked_roots() {
+        let (dir, mut config) = tracked(
+            &[
+                "Anime/Watching",
+                "Anime/Local Rewatch",
+                "Anime/Abandoned",
+                "Anime/Finished",
+                "Anime/Rewatch/Bleach",
+                "Movies/Monster",
+                "Anime/Naruto",
+            ],
+            &["Anime", "Anime/Rewatch", "Movies"],
+        );
+        let anime = at(dir.path(), "Anime");
+        let rewatch = at(dir.path(), "Anime/Rewatch");
+        let movies = at(dir.path(), "Movies");
+        add_sync_exclusion(&mut config, &anime, Some("Naruto"));
+        add_sync_exclusion(&mut config, &movies, None);
+
+        for status in all_statuses() {
+            let state = state_of(
+                vec![
+                    series_at(&anime, "Watching", status),
+                    // No directory: an orphaned record.
+                    series_at(&anime, "Deleted", status),
+                    series_at(&anime, "Naruto", status),
+                    series_at(&movies, "Monster", status),
+                    // A directory that is itself a tracked root is never a series.
+                    series_at(&anime, "Rewatch", status),
+                    series_at(&rewatch, "Bleach", status),
+                ],
+                Vec::new(),
+            );
+            let expected = match status {
+                Status::InProgress | Status::Completed => vec![
+                    (anime.clone(), "Watching".to_string()),
+                    (rewatch.clone(), "Bleach".to_string()),
+                ],
+                Status::Paused | Status::Dropped => Vec::new(),
+            };
+            assert_eq!(
+                eligible_targets(&state, &config, Some(dir.path())),
+                expected,
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn eligible_targets_honour_exclusions_by_stored_root_under_aliased_roots() {
+        let (dir, mut config) = tracked(
+            &[
+                "real/Monster",
+                "real/Naruto",
+                "anime/Monster",
+                "anime/rewatch/Monster",
+            ],
+            &["real", "anime", "anime/rewatch"],
+        );
+        let home = dir.path();
+        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
+        let (real, link_root) = (at(home, "real"), at(home, "link"));
+        let (anime, nested) = (at(home, "anime"), at(home, "anime/rewatch"));
+        config.roots.paths.push(link_root.clone());
+        // One series excluded under the symlink root, a whole nested root excluded.
+        add_sync_exclusion(&mut config, &link_root, Some("Monster"));
+        add_sync_exclusion(&mut config, &nested, None);
+        let state = state_of(
+            [
+                (&real, "Monster"),
+                (&real, "Naruto"),
+                (&link_root, "Monster"),
+                (&link_root, "Naruto"),
+                (&anime, "Monster"),
+                (&nested, "Monster"),
+            ]
+            .map(|(root, name)| series_at(root, name, Status::InProgress))
+            .to_vec(),
+            Vec::new(),
+        );
+
+        assert_eq!(
+            sorted(eligible_targets(&state, &config, Some(home))),
+            sorted(vec![
+                (real.clone(), "Monster".to_string()),
+                (real, "Naruto".to_string()),
+                (link_root, "Naruto".to_string()),
+                (anime, "Monster".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn eligible_targets_follow_the_stored_root_under_every_root_layout() {
+        let (dir, mut config) = tracked(
+            &[
+                "real/Monster",
+                "anime/Monster",
+                "anime/rewatch/Monster",
+                "tilde/Monster",
+                "target_root/Other",
+            ],
+            &[],
+        );
+        let home = dir.path();
+        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
+        std::os::unix::fs::symlink(home.join("target_root"), home.join("anime/Aliased")).unwrap();
+        let stored = [
+            format!("{}/", home.join("real").display()),
+            at(home, "link"),
+            at(home, "anime"),
+            at(home, "anime/rewatch"),
+            "~/tilde".to_string(),
+            at(home, "target_root"),
+        ];
+        config.roots.paths.extend(stored.iter().cloned());
+        let state = state_of(
+            [
+                (&stored[0], "Monster"),
+                (&stored[1], "Monster"),
+                (&stored[2], "Monster"),
+                (&stored[3], "Monster"),
+                (&stored[4], "Monster"),
+                // Tracked roots and symlinked-in roots are not series of the parent.
+                (&stored[2], "rewatch"),
+                (&stored[2], "Aliased"),
+                (&stored[5], "Other"),
+            ]
+            .map(|(root, name)| series_at(root, name, Status::InProgress))
+            .to_vec(),
+            Vec::new(),
+        );
+
+        assert_eq!(
+            sorted(eligible_targets(&state, &config, Some(home))),
+            sorted(vec![
+                (stored[0].clone(), "Monster".to_string()),
+                (stored[1].clone(), "Monster".to_string()),
+                (stored[2].clone(), "Monster".to_string()),
+                (stored[3].clone(), "Monster".to_string()),
+                (stored[4].clone(), "Monster".to_string()),
+                (stored[5].clone(), "Other".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_series_dropped_by_the_real_command_is_never_a_target_and_counts_nothing() {
+        let (dir, config) = tracked(&["Anime/One Piece"], &["Anime"]);
+        let root = at(dir.path(), "Anime");
+        for position in IRRELEVANT_POSITIONS {
+            let mut state = state_of(
+                vec![series_at(&root, "One Piece", Status::InProgress)],
+                Vec::new(),
+            );
+            state.series[0].episode_number = Some(1);
+            state.series[0].position_seconds = position;
+
+            crate::pause_drop::drop_series(&mut state, &root, "One Piece").unwrap();
 
             assert_eq!(
                 eligible_targets(&state, &config, Some(dir.path())),
-                Vec::<(String, String)>::new(),
-                "position {position}"
+                Vec::new(),
+                "{position}"
             );
             assert_eq!(local_effective_episode(&state.series[0]), 0);
         }
     }
 
     #[test]
-    fn eligible_targets_skips_a_record_for_a_directory_that_is_itself_a_tracked_root() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let rewatch = anime.join("Rewatch");
-        fs::create_dir_all(rewatch.join("Bleach")).unwrap();
+    fn sync_exclusions_match_the_stored_root_and_are_added_once() {
         let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatch.to_string_lossy().into_owned());
-
-        let mut stale = record_with(Status::InProgress, 3, 120.0);
-        stale.root = anime.to_string_lossy().into_owned();
-        stale.name = "Rewatch".to_string();
-        let mut live = record_with(Status::InProgress, 3, 120.0);
-        live.root = rewatch.to_string_lossy().into_owned();
-        live.name = "Bleach".to_string();
-        let state = State {
-            series: vec![stale, live],
-            mal_links: Vec::new(),
-        };
-
         assert_eq!(
-            eligible_targets(&state, &config, Some(dir.path())),
-            vec![(rewatch.to_string_lossy().into_owned(), "Bleach".to_string())]
+            add_sync_exclusion(&mut config, ANIME, Some("Monster")),
+            SyncExclusionOutcome::Added
         );
-    }
-
-    #[test]
-    fn eligible_targets_follow_the_stored_root_under_every_root_layout() {
-        let dir = tempdir().unwrap();
-        let home = dir.path();
-        fs::create_dir_all(home.join("real/Monster")).unwrap();
-        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
-        fs::create_dir_all(home.join("anime/Monster")).unwrap();
-        fs::create_dir_all(home.join("anime/rewatch/Monster")).unwrap();
-        fs::create_dir_all(home.join("tilde/Monster")).unwrap();
-        fs::create_dir_all(home.join("target_root/Other")).unwrap();
-        std::os::unix::fs::symlink(home.join("target_root"), home.join("anime/Aliased")).unwrap();
-
-        let stored = [
-            format!("{}/", home.join("real").display()),
-            home.join("link").to_string_lossy().into_owned(),
-            home.join("anime").to_string_lossy().into_owned(),
-            home.join("anime/rewatch").to_string_lossy().into_owned(),
-            "~/tilde".to_string(),
-            home.join("target_root").to_string_lossy().into_owned(),
+        assert_eq!(
+            add_sync_exclusion(&mut config, ANIME, Some("Monster")),
+            SyncExclusionOutcome::AlreadyExcluded
+        );
+        assert_eq!(
+            add_sync_exclusion(&mut config, "~/Movies", None),
+            SyncExclusionOutcome::Added
+        );
+        assert_eq!(
+            add_sync_exclusion(&mut config, "~/Movies", None),
+            SyncExclusionOutcome::AlreadyExcluded
+        );
+        assert_eq!(
+            config.sync_exclusions,
+            vec![
+                SyncExclusion {
+                    root: ANIME.to_string(),
+                    series: Some("Monster".to_string())
+                },
+                SyncExclusion {
+                    root: "~/Movies".to_string(),
+                    series: None
+                },
+            ]
+        );
+        let cases = [
+            (ANIME, "Monster", true),
+            (ANIME, "Naruto", false),
+            ("~/Anime/", "Monster", false),
+            ("~/Other", "Monster", false),
+            ("~/Movies", "Akira", true),
+            ("~/Movies", "Monster", true),
+            ("~/Movie", "Akira", false),
         ];
-        let mut config = Config::default();
-        config.roots.paths.extend(stored.iter().cloned());
-
-        let mut records = Vec::new();
-        for (root, name) in [
-            (&stored[0], "Monster"),
-            (&stored[1], "Monster"),
-            (&stored[2], "Monster"),
-            (&stored[3], "Monster"),
-            (&stored[4], "Monster"),
-            (&stored[2], "rewatch"),
-            (&stored[2], "Aliased"),
-            (&stored[5], "Other"),
-        ] {
-            let mut record = record_with(Status::InProgress, 3, 120.0);
-            record.root.clone_from(root);
-            record.name = name.to_string();
-            records.push(record);
+        for (root, name, expected) in cases {
+            assert_eq!(
+                is_sync_excluded(&config, root, name),
+                expected,
+                "{root} {name}"
+            );
         }
-        let state = State {
-            series: records,
-            mal_links: Vec::new(),
-        };
-
-        let mut got = eligible_targets(&state, &config, Some(home));
-        got.sort();
-        let mut want: Vec<(String, String)> = [
-            (&stored[0], "Monster"),
-            (&stored[1], "Monster"),
-            (&stored[2], "Monster"),
-            (&stored[3], "Monster"),
-            (&stored[4], "Monster"),
-            (&stored[5], "Other"),
-        ]
-        .iter()
-        .map(|(r, n)| ((*r).clone(), (*n).to_string()))
-        .collect();
-        want.sort();
-        assert_eq!(got, want);
+        // A series entry and a whole-root entry for one root stay distinct.
+        add_sync_exclusion(&mut config, ANIME, None);
+        assert_eq!(config.sync_exclusions.len(), 3);
     }
 
-    #[test]
-    fn local_effective_keeps_mal_awareness_when_a_finished_series_is_rewatched_from_episode_one() {
-        // Finished all 12 and synced, then reopened at episode 1 mid-watch:
-        // the count sent to MAL must not drop below what MAL already has.
-        let mut record = base_record();
-        record.status = Status::InProgress;
-        record.current_relative_path = "One Piece/ep01.mkv".to_string();
-        record.episode_number = Some(1);
-        record.mal_episode_awareness = Some(12);
-        assert_eq!(local_effective_episode(&record), 12);
-    }
+    // --- pulling MAL progress back into the local cursor ---
 
     #[test]
-    fn apply_merge_result_push_records_awareness_without_touching_updated_at_for_every_status() {
-        // `updated_at` is the reconcile freshness cutoff and the idle-pause
-        // clock; a sync that only learns an episode count is neither.
-        for status in [
-            Status::InProgress,
-            Status::Paused,
-            Status::Dropped,
-            Status::Completed,
-        ] {
-            let mut record = base_record();
-            record.status = status;
-            record.updated_at = 5;
-            let mut expected = record.clone();
-            expected.mal_episode_awareness = Some(12);
-            let mut state = State {
-                series: vec![record],
-                mal_links: Vec::new(),
-            };
-
-            apply_merge_result(&mut state, "~/Anime", "One Piece", MergeAction::Push(12));
-
-            assert_eq!(state.series[0], expected, "{status:?}");
+    fn synced_mal_progress_advances_the_local_cursor_and_never_moves_it_back() {
+        let (dir, config) = tracked(&["Anime/Virgin Road"], &["Anime"]);
+        let series_dir = dir.path().join("Anime/Virgin Road");
+        for episode in 1..=12 {
+            fs::File::create(series_dir.join(format!("Virgin Road - S01E{episode:02}.mkv")))
+                .unwrap();
         }
+        let root = at(dir.path(), "Anime");
+        let mut record = series_at(&root, "Virgin Road", Status::InProgress);
+        record.current_relative_path = "Virgin Road/Virgin Road - S01E07.mkv".to_string();
+        record.position_seconds = 600.0;
+        record.episode_number = Some(7);
+        // Awareness is 9 but the cursor stayed on 7, as an older release left it.
+        record.mal_episode_awareness = Some(9);
+        let mut state = state_of(vec![record], Vec::new());
+        let outcomes = vec![SeriesOutcome {
+            root: root.clone(),
+            name: "Virgin Road".to_string(),
+            kind: merged(42, MergeAction::NoOp),
+        }];
+
+        let advanced = apply_synced_progress(&config, &mut state, &outcomes, Some(dir.path()));
+
+        assert_eq!(advanced, vec![(root.clone(), "Virgin Road".to_string(), 9)]);
+        let record = &state.series[0];
+        assert_eq!(
+            record.current_relative_path,
+            "Virgin Road/Virgin Road - S01E10.mkv"
+        );
+        assert_eq!(record.position_seconds, 0.0);
+        assert_eq!(record.episode_number, Some(10));
+        assert_eq!(record.status, Status::InProgress);
+        assert_eq!(record.mal_episode_awareness, Some(9));
+
+        // MAL behind the cursor: nothing moves.
+        let before = state.clone();
+        assert!(!advance_local_cursor(
+            &config,
+            &mut state,
+            &root,
+            "Virgin Road",
+            5,
+            Some(dir.path())
+        ));
+        assert_eq!(state, before);
     }
 
     // --- ani-cli series ---
+
+    fn ani_config(enabled: bool) -> Config {
+        let mut config = Config::default();
+        config.ani_cli.enabled = enabled;
+        config
+    }
 
     fn ani_record(name: &str, status: Status, cursor: u32, position: f64) -> SeriesRecord {
         SeriesRecord {
@@ -3160,107 +2279,84 @@ mod tests {
         }
     }
 
-    fn ani_config(enabled: bool) -> Config {
-        let mut config = Config::default();
-        config.ani_cli.enabled = enabled;
-        config
+    fn ani_target(name: &str) -> (String, String) {
+        (ani_cli::ROOT.to_string(), name.to_string())
     }
 
     #[test]
-    fn eligible_targets_for_ani_cli_follow_the_status_table_only_while_the_source_is_on() {
+    fn ani_cli_shows_are_targets_by_status_only_while_the_source_is_on_and_not_excluded() {
         for status in all_statuses() {
             for position in IRRELEVANT_POSITIONS {
-                let state = State {
-                    series: vec![ani_record("Blue Lock", status, 5, position)],
-                    mal_links: Vec::new(),
-                };
+                let state = state_of(
+                    vec![ani_record("Blue Lock", status, 5, position)],
+                    Vec::new(),
+                );
                 let on = match status {
-                    Status::InProgress | Status::Completed => {
-                        vec![(ani_cli::ROOT.to_string(), "Blue Lock".to_string())]
-                    }
+                    Status::InProgress | Status::Completed => vec![ani_target("Blue Lock")],
                     Status::Paused | Status::Dropped => Vec::new(),
                 };
-
                 assert_eq!(
                     eligible_targets(&state, &ani_config(true), None),
                     on,
-                    "{status:?} at {position}"
+                    "{status:?} {position}"
                 );
                 assert_eq!(
                     eligible_targets(&state, &ani_config(false), None),
-                    Vec::<(String, String)>::new(),
-                    "{status:?} at {position} while off"
+                    Vec::new(),
+                    "{status:?} off"
                 );
             }
         }
-    }
 
-    #[test]
-    fn eligible_targets_for_ani_cli_honour_sync_exclusions_by_show_or_whole_source() {
-        let state = State {
-            series: vec![
+        let state = state_of(
+            vec![
                 ani_record("Blue Lock", Status::InProgress, 5, 0.0),
                 ani_record("Chained Soldier", Status::InProgress, 5, 0.0),
             ],
-            mal_links: Vec::new(),
-        };
-
+            Vec::new(),
+        );
         let mut by_show = ani_config(true);
         add_sync_exclusion(&mut by_show, ani_cli::ROOT, Some("Blue Lock"));
         assert_eq!(
             eligible_targets(&state, &by_show, None),
-            vec![(ani_cli::ROOT.to_string(), "Chained Soldier".to_string())]
+            vec![ani_target("Chained Soldier")]
         );
-
         let mut whole = ani_config(true);
         add_sync_exclusion(&mut whole, ani_cli::ROOT, None);
+        assert_eq!(eligible_targets(&state, &whole, None), Vec::new());
+    }
+
+    #[test]
+    fn an_ani_cli_show_needs_no_directory_even_beside_a_folder_series_of_the_same_name() {
+        let (dir, mut config) = tracked(&["Anime/Blue Lock"], &["Anime"]);
+        config.ani_cli.enabled = true;
+        let root = at(dir.path(), "Anime");
+        let state = state_of(
+            vec![
+                series_at(&root, "Blue Lock", Status::InProgress),
+                ani_record("Blue Lock", Status::InProgress, 5, 0.0),
+            ],
+            Vec::new(),
+        );
+
         assert_eq!(
-            eligible_targets(&state, &whole, None),
-            Vec::<(String, String)>::new()
+            sorted(eligible_targets(&state, &config, Some(dir.path()))),
+            sorted(vec![
+                (root, "Blue Lock".to_string()),
+                ani_target("Blue Lock")
+            ])
         );
     }
 
     #[test]
-    fn an_ani_cli_show_is_eligible_without_any_directory_beside_a_folder_series_of_the_same_name() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(root.join("Blue Lock")).unwrap();
-        let root_s = root.to_string_lossy().into_owned();
-        let mut config = ani_config(true);
-        config.roots.paths.push(root_s.clone());
-        let state = State {
-            series: vec![
-                SeriesRecord {
-                    root: root_s.clone(),
-                    name: "Blue Lock".to_string(),
-                    ..record_with(Status::InProgress, 3, 0.0)
-                },
-                ani_record("Blue Lock", Status::InProgress, 5, 0.0),
-            ],
-            mal_links: Vec::new(),
-        };
-
-        let mut got = eligible_targets(&state, &config, Some(dir.path()));
-        got.sort();
-
-        let mut want = vec![
-            (root_s, "Blue Lock".to_string()),
-            (ani_cli::ROOT.to_string(), "Blue Lock".to_string()),
-        ];
-        want.sort();
-        assert_eq!(got, want);
-    }
-
-    #[test]
-    fn advance_local_cursor_for_ani_cli_moves_to_the_episode_after_mal_only_when_mal_is_ahead() {
-        // Cursor 5 means 4 watched. (MAL's count, moved?, resulting cursor)
+    fn an_ani_cli_cursor_moves_past_mal_only_when_mal_is_ahead_and_the_show_is_active() {
+        // Cursor 5 means 4 watched: (MAL's count, moved, cursor after).
         for (watched, moved, cursor) in [(3, false, 5), (4, false, 5), (5, true, 6), (9, true, 10)]
         {
-            let mut state = State {
-                series: vec![ani_record("Blue Lock", Status::InProgress, 5, 700.0)],
-                mal_links: Vec::new(),
-            };
-
+            let mut state = state_of(
+                vec![ani_record("Blue Lock", Status::InProgress, 5, 700.0)],
+                Vec::new(),
+            );
             let did = advance_local_cursor(
                 &ani_config(true),
                 &mut state,
@@ -3269,7 +2365,6 @@ mod tests {
                 watched,
                 None,
             );
-
             assert_eq!(did, moved, "watched {watched}");
             let record = &state.series[0];
             assert_eq!(record.episode_number, Some(cursor), "watched {watched}");
@@ -3280,17 +2375,16 @@ mod tests {
             );
             assert_eq!(record.updated_at > 1, moved, "watched {watched}");
         }
-    }
-
-    #[test]
-    fn advance_local_cursor_for_ani_cli_leaves_dropped_completed_and_episodeless_records_alone() {
-        for status in [Status::Dropped, Status::Completed] {
-            let mut state = State {
-                series: vec![ani_record("Blue Lock", status, 5, 700.0)],
-                mal_links: Vec::new(),
-            };
+        let mut episodeless = ani_record("Blue Lock", Status::InProgress, 5, 0.0);
+        episodeless.episode_number = None;
+        let untouched = [
+            ani_record("Blue Lock", Status::Dropped, 5, 700.0),
+            ani_record("Blue Lock", Status::Completed, 5, 700.0),
+            episodeless,
+        ];
+        for record in untouched {
+            let mut state = state_of(vec![record], Vec::new());
             let before = state.clone();
-
             assert!(!advance_local_cursor(
                 &ani_config(true),
                 &mut state,
@@ -3299,143 +2393,90 @@ mod tests {
                 20,
                 None
             ));
-            assert_eq!(state, before, "{status:?}");
+            assert_eq!(state, before);
         }
-        let mut record = ani_record("Blue Lock", Status::InProgress, 5, 0.0);
-        record.episode_number = None;
-        let mut state = State {
-            series: vec![record],
-            mal_links: Vec::new(),
-        };
-        let before = state.clone();
-
-        assert!(!advance_local_cursor(
-            &ani_config(true),
-            &mut state,
-            ani_cli::ROOT,
-            "Blue Lock",
-            20,
-            None
-        ));
-        assert_eq!(state, before);
-    }
-
-    fn list_with(title: &str, watched: u32) -> String {
-        format!(
-            r#"{{"data":[{{"node":{{"id":7,"title":"{title}","num_episodes":24,"alternative_titles":{{"en":"","ja":"","synonyms":[]}}}},"list_status":{{"status":"watching","num_episodes_watched":{watched}}}}}]}}"#
-        )
     }
 
     #[test]
-    fn run_sync_links_an_ani_cli_show_by_exact_title_and_pushes_the_watched_count() {
+    fn an_ani_cli_show_links_by_exact_title_and_syncs_like_a_folder_series() {
+        // Linked by title; pushes the watched count and saves MAL's total.
         let client = FakeClient::new();
-        client.push_list_response(200, &list_with("Blue Lock", 3));
-        let mut state = State {
-            series: vec![ani_record("Blue Lock", Status::InProgress, 9, 100.0)],
-            mal_links: Vec::new(),
-        };
-
+        client.push_list_response(200, &list_json("Blue Lock", 7, 3, 24));
+        let mut state = state_of(
+            vec![ani_record("Blue Lock", Status::InProgress, 9, 100.0)],
+            Vec::new(),
+        );
         let outcomes = run_sync(
             &client,
             "token",
             &mut state,
-            &[(ani_cli::ROOT.to_string(), "Blue Lock".to_string())],
+            &[ani_target("Blue Lock")],
             Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
+            THRESHOLD,
         );
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 7,
-                action: MergeAction::Push(8)
-            }
-        );
+        assert_eq!(outcomes[0].kind, merged(7, MergeAction::Push(8)));
         assert_eq!(
             state.mal_links,
             vec![MalLink {
                 root: ani_cli::ROOT.to_string(),
                 name: "Blue Lock".to_string(),
                 mal_id: 7,
-                total_episodes: Some(24),
+                total_episodes: Some(24)
             }]
         );
         let patches = client.patch_calls.borrow();
         assert_eq!(patches.len(), 1);
         assert_eq!(pushed_count(&patches[0].1), Some(8));
-    }
+        drop(patches);
 
-    #[test]
-    fn run_sync_never_writes_a_lower_episode_for_an_ani_cli_show_and_pulls_the_cursor() {
+        // MAL ahead: nothing written, the cursor is pulled to the episode after.
         let client = FakeClient::new();
-        client.push_list_response(200, &list_with("Blue Lock", 18));
-        let mut state = State {
-            series: vec![ani_record("Blue Lock", Status::InProgress, 3, 100.0)],
-            mal_links: Vec::new(),
-        };
-        let targets = [(ani_cli::ROOT.to_string(), "Blue Lock".to_string())];
-
+        client.push_list_response(200, &list_json("Blue Lock", 7, 18, 24));
+        let mut state = state_of(
+            vec![ani_record("Blue Lock", Status::InProgress, 3, 100.0)],
+            Vec::new(),
+        );
         let outcomes = run_sync(
             &client,
             "token",
             &mut state,
-            &targets,
+            &[ani_target("Blue Lock")],
             Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
+            THRESHOLD,
         );
         let advanced = apply_synced_progress(&ani_config(true), &mut state, &outcomes, None);
-
-        assert_eq!(
-            outcomes[0].kind,
-            OutcomeKind::Merged {
-                mal_id: 7,
-                action: MergeAction::Pull(18)
-            }
-        );
-        assert!(
-            client.patch_calls.borrow().is_empty(),
-            "nothing may be written"
-        );
+        assert_eq!(outcomes[0].kind, merged(7, MergeAction::Pull(18)));
+        assert_eq!(*client.patch_calls.borrow(), Vec::new());
         assert_eq!(
             advanced,
             vec![(ani_cli::ROOT.to_string(), "Blue Lock".to_string(), 18)]
         );
-        assert_eq!(state.series[0].episode_number, Some(19));
-        assert_eq!(state.series[0].position_seconds, 0.0);
-    }
-
-    #[test]
-    fn run_sync_pushes_the_full_count_and_completes_the_mal_entry_for_a_completed_ani_cli_show() {
-        let client = FakeClient::new();
-        client.push_status_response(
-            200,
-            r#"{"id":7,"title":"T","num_episodes":12,"my_list_status":{"status":"watching","num_episodes_watched":5}}"#,
+        assert_eq!(
+            (
+                state.series[0].episode_number,
+                state.series[0].position_seconds
+            ),
+            (Some(19), 0.0)
         );
-        let mut state = State {
-            series: vec![ani_record("Blue Lock", Status::Completed, 12, 0.0)],
-            mal_links: vec![MalLink {
+
+        // A completed show pushes the full count and completes the entry.
+        let client = FakeClient::new();
+        client.push_status_response(200, &status_json(7, "watching", 5, Some(12)));
+        let mut state = state_of(
+            vec![ani_record("Blue Lock", Status::Completed, 12, 0.0)],
+            vec![MalLink {
                 root: ani_cli::ROOT.to_string(),
                 name: "Blue Lock".to_string(),
                 mal_id: 7,
                 total_episodes: None,
             }],
-        };
-
-        run_sync_on_date(
-            &client,
-            "token",
-            &mut state,
-            &[(ani_cli::ROOT.to_string(), "Blue Lock".to_string())],
-            Duration::ZERO,
-            TEST_FUZZY_MATCH_THRESHOLD,
-            "2026-09-23",
         );
-
+        run_all(&client, &mut state, &[ani_target("Blue Lock")]);
         assert_eq!(
             *client.patch_calls.borrow(),
-            vec![(
-                "https://api.myanimelist.net/v2/anime/7/my_list_status".to_string(),
-                "num_watched_episodes=12&status=completed&finish_date=2026-09-23".to_string()
+            vec![patch(
+                7,
+                "num_watched_episodes=12&status=completed&finish_date=2026-09-23"
             )]
         );
     }
