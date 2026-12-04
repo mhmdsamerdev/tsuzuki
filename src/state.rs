@@ -10,6 +10,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -161,20 +162,57 @@ pub fn atomic_write(path: &Path, contents: &[u8], unix_mode: Option<u32>) -> io:
     })?;
     fs::create_dir_all(parent)?;
 
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    io::Write::write_all(&mut temp, contents)?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?
+        .to_string_lossy();
+    let (temp_path, mut file) = create_temp(parent, &file_name)?;
 
-    #[cfg(unix)]
-    if let Some(mode) = unix_mode {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(fs::Permissions::from_mode(mode))?;
+    let written = (|| {
+        io::Write::write_all(&mut file, contents)?;
+
+        #[cfg(unix)]
+        if let Some(mode) = unix_mode {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = unix_mode;
+
+        drop(file);
+        fs::rename(&temp_path, path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&temp_path);
     }
-    #[cfg(not(unix))]
-    let _ = unix_mode;
+    written
+}
 
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
+/// Creates a fresh owner-only temp file next to its target, so the rename stays on one filesystem.
+fn create_temp(parent: &Path, file_name: &str) -> io::Result<(PathBuf, fs::File)> {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    open_temp(parent, file_name, COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// Tries `first`, then the next few numbers, so a stale file from a crashed
+/// run with a recycled pid never blocks a write.
+fn open_temp(parent: &Path, file_name: &str, first: u64) -> io::Result<(PathBuf, fs::File)> {
+    const ATTEMPTS: u64 = 16;
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+
+    let mut last = None;
+    for n in first..first + ATTEMPTS {
+        let temp_path = parent.join(format!(".{file_name}.tmp.{}.{n}", std::process::id()));
+        match options.open(&temp_path) {
+            Ok(file) => return Ok((temp_path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.expect("at least one attempt was made"))
 }
 
 #[cfg(test)]
@@ -512,6 +550,135 @@ updated_at = 1700000000
             .collect();
         assert_eq!(names, vec!["state.toml"]);
         assert_eq!(fs::read(path.join("keep")).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_without_unix_mode_creates_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+
+        atomic_write(&path, b"x", None).unwrap();
+
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    #[test]
+    fn atomic_write_creates_missing_parent_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a").join("b").join("state.toml");
+
+        atomic_write(&path, b"deep", None).unwrap();
+
+        assert_eq!(fs::read(&path).unwrap(), b"deep");
+    }
+
+    #[test]
+    fn atomic_write_concurrent_writers_all_succeed_and_leave_one_whole_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        let contents: Vec<String> = (0..8).map(|i| format!("writer-{i}")).collect();
+
+        std::thread::scope(|s| {
+            for c in &contents {
+                let path = &path;
+                s.spawn(move || {
+                    for _ in 0..25 {
+                        atomic_write(path, c.as_bytes(), None).unwrap();
+                    }
+                });
+            }
+        });
+
+        let final_text = String::from_utf8(fs::read(&path).unwrap()).unwrap();
+        assert!(
+            contents.contains(&final_text),
+            "partial or mixed content: {final_text:?}"
+        );
+        let names: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["state.toml"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_when_directory_is_read_only_errors_and_leaves_existing_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.toml");
+        fs::write(&path, b"old").unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = atomic_write(&path, b"new", None);
+
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        // Running as root bypasses directory permissions; only assert when it applied.
+        if result.is_err() {
+            assert_eq!(fs::read(&path).unwrap(), b"old");
+            let names: Vec<_> = fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(names, vec!["state.toml"]);
+        }
+    }
+
+    #[test]
+    fn open_temp_skips_stale_files_and_takes_the_next_free_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        for n in [5, 6] {
+            fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
+        }
+
+        let (path, _file) = open_temp(dir.path(), "s", 5).unwrap();
+
+        assert_eq!(path, dir.path().join(format!(".s.tmp.{pid}.7")));
+        assert_eq!(
+            fs::read(dir.path().join(format!(".s.tmp.{pid}.6"))).unwrap(),
+            b"stale"
+        );
+    }
+
+    #[test]
+    fn open_temp_gives_up_after_sixteen_stale_names_with_already_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        for n in 5..21 {
+            fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
+        }
+
+        let err = open_temp(dir.path(), "s", 5).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn open_temp_uses_the_sixteenth_name_when_only_fifteen_are_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = std::process::id();
+        for n in 5..20 {
+            fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
+        }
+
+        let (path, _file) = open_temp(dir.path(), "s", 5).unwrap();
+
+        assert_eq!(path, dir.path().join(format!(".s.tmp.{pid}.20")));
+    }
+
+    #[test]
+    fn open_temp_missing_directory_returns_not_found_without_retrying() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let err = open_temp(&dir.path().join("nope"), "s", 0).unwrap_err();
+
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
     }
 
     #[test]

@@ -383,10 +383,7 @@ pub fn install_script(script_path: &Path) -> io::Result<()> {
         )
     })?;
     fs::create_dir_all(dir)?;
-    let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-    io::Write::write_all(&mut temp, BUNDLED_SCRIPT.as_bytes())?;
-    temp.persist(script_path).map_err(|e| e.error)?;
-    Ok(())
+    crate::state::atomic_write(script_path, BUNDLED_SCRIPT.as_bytes(), None)
 }
 
 // --- 1f. mpv-log directory reachability ---
