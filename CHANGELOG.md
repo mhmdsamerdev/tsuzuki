@@ -2,6 +2,10 @@
 
 All notable changes to Tsuzuki are documented here.
 
+## [Unreleased]
+
+- Faster commands on large libraries: `status` and `resume` no longer walk every series, and mpv-log paths resolve with far fewer filesystem calls.
+
 ## [v0.3.0]
 
 - Smaller binary (about 2 MB less) and faster builds: filename parsing no longer pulls in `regex`.

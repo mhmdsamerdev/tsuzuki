@@ -1,6 +1,7 @@
 //! `tsuzuki add`: validates a root and appends it to the in-memory `Config`.
 //! The caller persists the config.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
@@ -71,6 +72,39 @@ fn add_root_with_home(
 pub(crate) fn normalize(path: &Path, home: Option<&Path>) -> PathBuf {
     let expanded = expand_tilde(path, home);
     fs::canonicalize(&expanded).unwrap_or(expanded)
+}
+
+/// [`normalize`] for many paths: a plain file's canonical path is its
+/// canonical parent plus its name, so each parent resolves once. A symlink or
+/// a missing file takes the full [`normalize`].
+pub(crate) struct Normalizer<'a> {
+    home: Option<&'a Path>,
+    real_parents: HashMap<PathBuf, Option<PathBuf>>,
+}
+
+impl<'a> Normalizer<'a> {
+    pub(crate) fn new(home: Option<&'a Path>) -> Self {
+        Self {
+            home,
+            real_parents: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn normalize(&mut self, path: &Path) -> PathBuf {
+        let expanded = expand_tilde(path, self.home);
+        if let (Some(parent), Some(name)) = (expanded.parent(), expanded.file_name())
+            && let Some(real_parent) = self
+                .real_parents
+                .entry(parent.to_path_buf())
+                .or_insert_with(|| fs::canonicalize(parent).ok())
+        {
+            let candidate = real_parent.join(name);
+            if fs::symlink_metadata(&candidate).is_ok_and(|m| !m.file_type().is_symlink()) {
+                return candidate;
+            }
+        }
+        normalize(path, self.home)
+    }
 }
 
 /// Canonical paths of every tracked root, for telling roots from series.
@@ -336,5 +370,44 @@ mod tests {
                 None,
             ]
         );
+    }
+
+    #[test]
+    fn normalizer_resolves_every_path_kind_like_a_full_canonicalize() {
+        let dir = tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        fs::create_dir_all(base.join("real/S")).unwrap();
+        fs::write(base.join("real/S/ep01.mkv"), b"").unwrap();
+        fs::write(base.join("real/S/ep02.mkv"), b"").unwrap();
+        fs::create_dir_all(base.join("Anime")).unwrap();
+        fs::write(base.join("Anime/plain.mkv"), b"").unwrap();
+        std::os::unix::fs::symlink(base.join("real/S"), base.join("Anime/Linked")).unwrap();
+        std::os::unix::fs::symlink(base.join("real/S/ep02.mkv"), base.join("Anime/link.mkv"))
+            .unwrap();
+        std::os::unix::fs::symlink(base.join("gone"), base.join("Anime/dangling.mkv")).unwrap();
+
+        // (path, canonical form); a path that doesn't resolve stays as written.
+        let cases = [
+            ("Anime/plain.mkv", "Anime/plain.mkv"),
+            // same parent again: served from the parent cache
+            ("Anime/plain.mkv", "Anime/plain.mkv"),
+            // a symlinked file resolves to its target
+            ("Anime/link.mkv", "real/S/ep02.mkv"),
+            // a symlinked parent resolves, and so does a file below it
+            ("Anime/Linked", "real/S"),
+            ("Anime/Linked/ep01.mkv", "real/S/ep01.mkv"),
+            ("Anime/../Anime/plain.mkv", "Anime/plain.mkv"),
+            ("Anime/missing.mkv", "Anime/missing.mkv"),
+            ("Anime/dangling.mkv", "Anime/dangling.mkv"),
+            ("nowhere/ep01.mkv", "nowhere/ep01.mkv"),
+        ];
+        let mut normalizer = Normalizer::new(None);
+        for (path, canonical) in cases {
+            assert_eq!(
+                normalizer.normalize(&base.join(path)),
+                base.join(canonical),
+                "{path}"
+            );
+        }
     }
 }

@@ -48,7 +48,14 @@ impl SeriesOverview {
 
 /// Every series under every tracked root, matched against `state`.
 /// A root that can't be read (unmounted, permission denied) is skipped.
-pub fn all_series(config: &Config, state: &State, home: Option<&Path>) -> Vec<SeriesOverview> {
+/// Series folders are walked for `file_count` only when `count_files`; callers
+/// that never show it pass `false` and get 0.
+pub fn all_series(
+    config: &Config,
+    state: &State,
+    home: Option<&Path>,
+    count_files: bool,
+) -> Vec<SeriesOverview> {
     let mut overviews = Vec::new();
     let tracked_root_real_paths: Vec<_> = config
         .roots
@@ -66,13 +73,17 @@ pub fn all_series(config: &Config, state: &State, home: Option<&Path>) -> Vec<Se
         let excluded = exclude::excluded_paths_for_root(config, root, home);
 
         for s in series_list {
-            let file_count = series::ordered_episodes_excluding(
-                &s.path,
-                &config.roots.video_extensions,
-                &excluded,
-            )
-            .map(|files| files.len())
-            .unwrap_or(0);
+            let file_count = if count_files {
+                series::ordered_episodes_excluding(
+                    &s.path,
+                    &config.roots.video_extensions,
+                    &excluded,
+                )
+                .map(|files| files.len())
+                .unwrap_or(0)
+            } else {
+                0
+            };
 
             let record = state.find(root, &s.name);
             overviews.push(overview_for(root, &s.name, record, file_count));
@@ -388,6 +399,29 @@ mod tests {
     }
 
     #[test]
+    fn all_series_counts_files_only_when_asked() {
+        use crate::testutil::tempdir;
+        use std::fs;
+
+        let dir = tempdir().unwrap();
+        let root = dir.path().join("Anime");
+        fs::create_dir_all(root.join("Monster")).unwrap();
+        fs::File::create(root.join("Monster").join("ep01.mkv")).unwrap();
+        fs::File::create(root.join("Monster").join("ep02.mkv")).unwrap();
+        let mut config = Config::default();
+        config.roots.paths.push(root.to_string_lossy().into_owned());
+
+        let counted = |count_files| {
+            all_series(&config, &State::default(), None, count_files)
+                .iter()
+                .map(|o| (o.name.clone(), o.file_count))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(counted(true), vec![("Monster".to_string(), 2)]);
+        assert_eq!(counted(false), vec![("Monster".to_string(), 0)]);
+    }
+
+    #[test]
     fn sorted_for_list_breaks_name_ties_by_root() {
         let mut a = overview("Monster", Some(Status::InProgress));
         a.root = "~/AltAnime".to_string();
@@ -431,7 +465,7 @@ mod tests {
             mal_links: Vec::new(),
         };
 
-        let overviews = all_series(&config, &state, None);
+        let overviews = all_series(&config, &state, None, true);
         assert_eq!(overviews.len(), 2);
 
         let monster = overviews.iter().find(|o| o.name == "Monster").unwrap();
@@ -470,7 +504,7 @@ mod tests {
             series: vec![],
             mal_links: Vec::new(),
         };
-        let overviews = all_series(&config, &state, None);
+        let overviews = all_series(&config, &state, None, true);
 
         let names: Vec<_> = overviews.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names.iter().filter(|n| **n == "Rewatches").count(), 0);
@@ -643,11 +677,11 @@ mod tests {
         };
         let mut config = Config::default();
 
-        assert_eq!(all_series(&config, &state, None), Vec::new());
+        assert_eq!(all_series(&config, &state, None, true), Vec::new());
 
         config.ani_cli.enabled = true;
         assert_eq!(
-            all_series(&config, &state, None),
+            all_series(&config, &state, None, true),
             vec![ani_overview("Blue Lock", Status::Paused)]
         );
     }
@@ -657,7 +691,10 @@ mod tests {
         let mut config = Config::default();
         config.ani_cli.enabled = true;
 
-        assert_eq!(all_series(&config, &State::default(), None), Vec::new());
+        assert_eq!(
+            all_series(&config, &State::default(), None, true),
+            Vec::new()
+        );
     }
 
     #[test]

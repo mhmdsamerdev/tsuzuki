@@ -10,7 +10,7 @@ use crate::ani_cli;
 use crate::anitomy;
 use crate::config::Config;
 use crate::exclude;
-use crate::roots::{expand_tilde, normalize, tracked_real_paths};
+use crate::roots::{Normalizer, expand_tilde};
 use crate::script_log::{self, ScriptLogEntry};
 use crate::series;
 use crate::state::{SeriesRecord, State, Status, now_unix};
@@ -137,6 +137,8 @@ fn reconcile_with_inputs(
         }
     }
 
+    let tracked_real_roots: Vec<PathBuf> = resolved.iter().map(|r| r.real_root.clone()).collect();
+    let mut normalizer = Normalizer::new(home);
     for (root, name) in pairs {
         reconcile_one_series(
             config,
@@ -147,6 +149,8 @@ fn reconcile_with_inputs(
             resume_seconds,
             completion_remaining_seconds,
             home,
+            &tracked_real_roots,
+            &mut normalizer,
         );
     }
 
@@ -393,11 +397,13 @@ fn reconcile_one_series(
     resume_seconds: u64,
     completion_remaining_seconds: u64,
     home: Option<&Path>,
+    tracked_real_roots: &[PathBuf],
+    normalizer: &mut Normalizer,
 ) {
     let expanded_root = expand_tilde(Path::new(root), home);
     let series_path = expanded_root.join(name);
     // A moved or deleted folder leaves its record untouched.
-    if !series::is_series_dir(&series_path, &tracked_real_paths(config, home)) {
+    if !series::is_series_dir_with(&series_path, tracked_real_roots, normalizer) {
         return;
     }
 
@@ -431,10 +437,10 @@ fn reconcile_one_series(
                 0
             } else {
                 let target = expanded_root.join(&record.current_relative_path);
-                let real_target = normalize(&target, home);
+                let real_target = normalizer.normalize(&target);
                 match ordered
                     .iter()
-                    .position(|p| normalize(p, home) == real_target)
+                    .position(|p| normalizer.normalize(p) == real_target)
                 {
                     Some(idx) => idx,
                     // The tracked file is gone or excluded; skip rather than
@@ -459,7 +465,7 @@ fn reconcile_one_series(
     let mut best: Option<(usize, f64, SystemTime)> = None;
     let mut completed: Vec<(usize, SystemTime)> = Vec::new();
     for (idx, file) in ordered.iter().enumerate().skip(start_index) {
-        let real_file = normalize(file, home);
+        let real_file = normalizer.normalize(file);
         let Some(candidate) = fresh_candidate(candidates, &real_file, cutoff) else {
             continue;
         };
@@ -520,7 +526,7 @@ fn reconcile_one_series(
             cutoff,
             resume_seconds,
             completion_remaining_seconds,
-            home,
+            normalizer,
         );
         return;
     }
@@ -598,7 +604,7 @@ fn apply_completion_advance(
     cutoff: Option<u64>,
     resume_seconds: u64,
     completion_remaining_seconds: u64,
-    home: Option<&Path>,
+    normalizer: &mut Normalizer,
 ) {
     let mut cursor = start_index;
     let identities = anitomy::episode_identity(ordered);
@@ -615,7 +621,7 @@ fn apply_completion_advance(
         }
         cursor += 1;
 
-        let real_file = normalize(&ordered[cursor], home);
+        let real_file = normalizer.normalize(&ordered[cursor]);
         let still_completed = match fresh_candidate(candidates, &real_file, cutoff) {
             Some(candidate) => matches!(
                 classify_entry(candidate, resume_seconds, completion_remaining_seconds),
@@ -649,6 +655,7 @@ fn apply_completion_advance(
 mod tests {
     use super::*;
     use crate::config::{Config, Exclusion};
+    use crate::roots::normalize;
     use crate::testutil::{TempDir, tempdir};
     use std::fs;
     use std::path::PathBuf;

@@ -970,7 +970,7 @@ fn resume_command(
         ControlFlow::Continue(scope) => scope,
     };
 
-    let overviews = overview::all_series(config, &state, home);
+    let overviews = overview::all_series(config, &state, home, false);
     let in_progress: Vec<_> = overview::group_by_root(
         overviews
             .into_iter()
@@ -1040,7 +1040,7 @@ fn status_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Ex
         Err(code) => return code,
     };
 
-    let overviews = overview::all_series(config, &state, home);
+    let overviews = overview::all_series(config, &state, home, false);
     let in_progress: Vec<_> = overviews
         .into_iter()
         .filter(|o| o.status == Some(Status::InProgress))
@@ -1073,7 +1073,7 @@ fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         Err(code) => return code,
     };
 
-    let overviews = overview::sorted_for_list(overview::all_series(config, &state, home));
+    let overviews = overview::sorted_for_list(overview::all_series(config, &state, home, true));
     if overviews.is_empty() {
         if has_no_sources(config) {
             println!("No tracked folders.");
@@ -1175,7 +1175,7 @@ fn start_command(
         ControlFlow::Continue(scope) => scope,
     };
 
-    let overviews = overview::all_series(config, &state, home);
+    let overviews = overview::all_series(config, &state, home, true);
     let eligible = overview::group_by_root(
         overview::sorted_for_list(overview::eligible_for_start(&overviews))
             .into_iter()

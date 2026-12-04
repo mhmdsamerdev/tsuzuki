@@ -5,6 +5,8 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::roots::Normalizer;
+
 /// A series: the immediate child of a tracked root, named verbatim after its directory.
 #[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -21,10 +23,11 @@ pub struct Series {
 #[allow(dead_code)]
 pub fn series_in_root(root: &Path, tracked_root_real_paths: &[PathBuf]) -> io::Result<Vec<Series>> {
     let mut series = Vec::new();
+    let mut normalizer = Normalizer::new(None);
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        if is_series_dir(&path, tracked_root_real_paths) {
+        if is_series_dir_with(&path, tracked_root_real_paths, &mut normalizer) {
             let name = entry.file_name().to_string_lossy().into_owned();
             series.push(Series { path, name });
         }
@@ -35,12 +38,17 @@ pub fn series_in_root(root: &Path, tracked_root_real_paths: &[PathBuf]) -> io::R
 
 /// True for a directory (symlinks followed) that is not itself a tracked root.
 pub fn is_series_dir(path: &Path, tracked_root_real_paths: &[PathBuf]) -> bool {
-    is_dir_following_symlinks(path) && !is_a_tracked_root(path, tracked_root_real_paths)
+    is_series_dir_with(path, tracked_root_real_paths, &mut Normalizer::new(None))
 }
 
-fn is_a_tracked_root(path: &Path, tracked_root_real_paths: &[PathBuf]) -> bool {
-    let real = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    tracked_root_real_paths.contains(&real)
+/// [`is_series_dir`] sharing one [`Normalizer`] across many paths.
+pub fn is_series_dir_with(
+    path: &Path,
+    tracked_root_real_paths: &[PathBuf],
+    normalizer: &mut Normalizer,
+) -> bool {
+    is_dir_following_symlinks(path)
+        && !tracked_root_real_paths.contains(&normalizer.normalize(path))
 }
 
 /// Episodes of a series in natural order: at each level, subdirectories (depth-first)
@@ -182,9 +190,11 @@ fn walk(
         };
 
         // Checked on the resolved path so a symlink into excluded content is caught too.
-        let real_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if is_excluded(&real_path, excluded) {
-            continue;
+        if !excluded.is_empty() {
+            let real_path = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            if is_excluded(&real_path, excluded) {
+                continue;
+            }
         }
 
         if metadata.is_dir() {

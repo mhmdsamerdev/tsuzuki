@@ -19,7 +19,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
-use crate::roots::{expand_tilde, normalize};
+use crate::roots::{Normalizer, expand_tilde, normalize};
 use crate::series;
 
 /// A script-log directory besides the native one, tagged with the OS it
@@ -87,7 +87,15 @@ pub fn mpv_log_dirs(home: Option<&Path>) -> Vec<PathBuf> {
 /// malformed ones (missing or empty path line, missing `reason=`, unparseable
 /// `duration=`/`position=`, unreadable mtime).
 fn parse_entry_file(path: &Path) -> Option<ScriptLogEntry> {
-    let contents = fs::read_to_string(path).ok()?;
+    let mut file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() {
+        return None;
+    }
+    // One exact-size read: `read_to_string` would add a seek, a stat and an EOF read.
+    let mut bytes = vec![0; usize::try_from(metadata.len()).ok()?];
+    io::Read::read_exact(&mut file, &mut bytes).ok()?;
+    let contents = String::from_utf8(bytes).ok()?;
     let mut lines = contents.lines();
 
     let first_line = lines.next()?;
@@ -125,7 +133,7 @@ fn parse_entry_file(path: &Path) -> Option<ScriptLogEntry> {
         return None;
     }
 
-    let mtime = fs::metadata(path).ok()?.modified().ok()?;
+    let mtime = metadata.modified().ok()?;
 
     Some(ScriptLogEntry {
         source_path,
@@ -172,11 +180,7 @@ pub(crate) fn scan_script_log_full(
             continue;
         };
         for entry in read_dir.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            if let Some(parsed) = parse_entry_file(&path) {
+            if let Some(parsed) = parse_entry_file(&entry.path()) {
                 if parsed.title.is_some() {
                     streams.push(parsed);
                 } else {
@@ -219,6 +223,7 @@ pub(crate) fn resolve_roots(tracked_roots: &[String], home: Option<&Path>) -> Ve
         .map(|r| normalize(Path::new(r), home))
         .collect();
 
+    let mut normalizer = Normalizer::new(home);
     tracked_roots
         .iter()
         .zip(&tracked_root_real_paths)
@@ -227,7 +232,10 @@ pub(crate) fn resolve_roots(tracked_roots: &[String], home: Option<&Path>) -> Ve
             let outside_children = series::series_in_root(&expanded_root, &tracked_root_real_paths)
                 .map(|list| {
                     list.into_iter()
-                        .map(|child| (child.name, normalize(&child.path, home)))
+                        .map(|child| {
+                            let real_child = normalizer.normalize(&child.path);
+                            (child.name, real_child)
+                        })
                         .filter(|(_, real_child)| !real_child.starts_with(real_root))
                         .collect()
                 })
@@ -289,8 +297,9 @@ fn merge_freshest_wins(
     home: Option<&Path>,
 ) -> BTreeMap<PathBuf, ScriptLogEntry> {
     let mut by_path: BTreeMap<PathBuf, ScriptLogEntry> = BTreeMap::new();
+    let mut normalizer = Normalizer::new(home);
     for entry in entries {
-        let key = normalize(&entry.source_path, home);
+        let key = normalizer.normalize(&entry.source_path);
         match by_path.get(&key) {
             Some(existing)
                 if (existing.mtime, &existing.source_path) >= (entry.mtime, &entry.source_path) => {

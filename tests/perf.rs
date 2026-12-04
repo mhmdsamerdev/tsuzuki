@@ -14,9 +14,12 @@ use std::path::Path;
 use std::process::{Command, Output};
 use std::time::{Duration, Instant};
 
-/// Upper bound for every warm command's median: about 2.5× the slowest
-/// measured (~80 ms on an NVMe laptop).
-const WARM_BUDGET: Duration = Duration::from_millis(200);
+/// Upper bound for every warm command's median: ~1.4× the slowest measured
+/// (`list`, ~105 ms on an NVMe laptop with btrfs). The same fixture ran
+/// 165-220 ms before per-entry path resolution was cached, so it trips on
+/// that regression. Machine drift (thermals, background load) can reach
+/// ~150 ms, so an occasional spurious failure is expected; rerun.
+const WARM_BUDGET: Duration = Duration::from_millis(150);
 
 /// Upper bound for every cold-cache command's median, on the project's disk.
 const COLD_BUDGET: Duration = Duration::from_millis(1000);
