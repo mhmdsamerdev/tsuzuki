@@ -774,78 +774,143 @@ pub fn ensure_access_token(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::BTreeSet;
     use std::net::{SocketAddr, TcpStream};
-    use std::sync::{Arc, Mutex};
     use std::thread;
 
-    // --- PKCE generation (RFC 7636 charset/length) ---
+    type Reply = Result<(u16, String), String>;
 
-    #[test]
-    fn pkce_verifier_is_64_chars_within_rfc7636_bounds() {
-        let pkce = generate_pkce().unwrap();
-        assert_eq!(pkce.code_verifier.len(), 64);
-        assert!((43..=128).contains(&pkce.code_verifier.len()));
+    /// A 200 token-endpoint reply carrying a fresh pair.
+    fn granted(access: &str, refresh: &str, expires_in: u64) -> Reply {
+        Ok((
+            200,
+            format!(
+                r#"{{"token_type":"Bearer","expires_in":{expires_in},"access_token":"{access}","refresh_token":"{refresh}"}}"#
+            ),
+        ))
     }
 
-    #[test]
-    fn pkce_verifier_uses_only_unreserved_characters() {
-        let pkce = generate_pkce().unwrap();
-        assert!(
-            pkce.code_verifier
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~')),
-            "verifier contains a character outside RFC 7636's unreserved set: {}",
-            pkce.code_verifier
-        );
+    fn rejected() -> Reply {
+        Ok((400, r#"{"error":"invalid_grant"}"#.to_string()))
     }
 
-    #[test]
-    fn pkce_challenge_equals_verifier_under_plain_method() {
-        let pkce = generate_pkce().unwrap();
-        assert_eq!(pkce.code_challenge, pkce.code_verifier);
-    }
-
-    #[test]
-    fn random_alphanumeric_returns_exactly_the_requested_length() {
-        for len in [0, 1, 32, 64, 1000] {
-            assert_eq!(random_alphanumeric(len).unwrap().len(), len, "len {len}");
+    fn token(access: &str, refresh: &str, expires_at: u64) -> TokenRecord {
+        TokenRecord {
+            access_token: access.to_string(),
+            refresh_token: refresh.to_string(),
+            expires_at,
         }
     }
 
+    /// Data API accepts only `valid_bearer` and otherwise answers `reject`;
+    /// the token endpoint answers `refresh`. Records bearers and post count.
+    struct FakeMal {
+        valid_bearer: &'static str,
+        reject: u16,
+        refresh: Reply,
+        bearers_seen: RefCell<Vec<String>>,
+        posts: Cell<u32>,
+    }
+
+    impl FakeMal {
+        fn new(valid_bearer: &'static str, reject: u16, refresh: Reply) -> Self {
+            Self {
+                valid_bearer,
+                reject,
+                refresh,
+                bearers_seen: Default::default(),
+                posts: Default::default(),
+            }
+        }
+
+        fn data(&self, bearer: &str) -> Result<HttpResponse, HttpError> {
+            self.bearers_seen.borrow_mut().push(bearer.to_string());
+            let status = if bearer == self.valid_bearer {
+                200
+            } else {
+                self.reject
+            };
+            Ok(HttpResponse {
+                status,
+                body: String::new(),
+            })
+        }
+    }
+
+    impl MalHttpClient for FakeMal {
+        fn post_form(&self, _: &str, _: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
+            self.posts.set(self.posts.get() + 1);
+            match &self.refresh {
+                Ok((status, body)) => Ok(HttpResponse {
+                    status: *status,
+                    body: body.clone(),
+                }),
+                Err(m) => Err(HttpError(m.clone())),
+            }
+        }
+
+        fn get(
+            &self,
+            _: &str,
+            bearer: &str,
+            _: &[(&str, &str)],
+        ) -> Result<HttpResponse, HttpError> {
+            self.data(bearer)
+        }
+
+        fn patch_form(
+            &self,
+            _: &str,
+            bearer: &str,
+            _: &[(&str, &str)],
+        ) -> Result<HttpResponse, HttpError> {
+            self.data(bearer)
+        }
+    }
+
+    // --- PKCE and random generation ---
+
     #[test]
-    fn random_alphanumeric_uses_only_ascii_letters_and_digits() {
-        let s = random_alphanumeric(5000).unwrap();
-        assert_eq!(
-            s.chars().find(|c| !c.is_ascii_alphanumeric()),
-            None,
-            "unexpected character in {s}"
-        );
+    fn pkce_and_state_generation_meet_rfc7636_shape_and_differ_per_call() {
+        let (a, b) = (generate_pkce().unwrap(), generate_pkce().unwrap());
+        for p in [&a, &b] {
+            assert_eq!(p.code_verifier.len(), 64);
+            assert!(
+                p.code_verifier
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.' | '_' | '~'))
+            );
+            // `plain` method: the challenge is the verifier itself.
+            assert_eq!(p.code_challenge, p.code_verifier);
+        }
+        assert_ne!(a.code_verifier, b.code_verifier);
+
+        let (s1, s2) = (generate_state().unwrap(), generate_state().unwrap());
+        assert_eq!(s1.len(), 32);
+        assert!(s1.chars().all(|c| c.is_ascii_alphanumeric()));
+        assert_ne!(s1, s2);
     }
 
     #[test]
-    fn random_alphanumeric_over_a_large_sample_produces_all_62_symbols() {
-        let seen: std::collections::BTreeSet<char> =
-            random_alphanumeric(62_000).unwrap().chars().collect();
-        let expected: std::collections::BTreeSet<char> =
-            ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
-        assert_eq!(seen, expected);
-    }
-
-    #[test]
-    fn random_alphanumeric_is_not_heavily_biased_towards_any_symbol() {
-        // 62,000 draws over 62 symbols: expect ~1000 each (sd ~31). 600..1400 is >12 sd wide.
+    fn random_alphanumeric_has_requested_length_and_covers_all_62_symbols_unbiased() {
+        for len in [0, 1, 32, 1000] {
+            assert_eq!(random_alphanumeric(len).unwrap().len(), len, "len {len}");
+        }
         let mut counts = std::collections::BTreeMap::new();
         for c in random_alphanumeric(62_000).unwrap().chars() {
             *counts.entry(c).or_insert(0usize) += 1;
         }
-        let out_of_band: Vec<_> = counts
-            .iter()
-            .filter(|(_, n)| !(600..=1400).contains(*n))
-            .collect();
-        assert_eq!(out_of_band, Vec::<(&char, &usize)>::new());
+        let all: BTreeSet<char> = ('a'..='z').chain('A'..='Z').chain('0'..='9').collect();
+        assert_eq!(counts.keys().copied().collect::<BTreeSet<_>>(), all);
+        // ~1000 each (sd ~31); 600..1400 is >12 sd wide.
+        assert!(
+            counts.values().all(|n| (600..=1400).contains(n)),
+            "{counts:?}"
+        );
     }
 
-    /// A byte source that replays `bytes` in 64-byte chunks, cycling.
+    /// A byte source replaying `bytes`, cycling.
     fn replay(bytes: &[u8]) -> impl FnMut(&mut [u8]) -> io::Result<()> + '_ {
         let mut i = 0;
         move |buf: &mut [u8]| {
@@ -858,42 +923,26 @@ mod tests {
     }
 
     #[test]
-    fn alphanumeric_from_maps_bytes_to_a_to_z_then_a_to_z_then_digits() {
-        // 0 -> 'A', 25 -> 'Z', 26 -> 'a', 51 -> 'z', 52 -> '0', 61 -> '9'.
-        let out = alphanumeric_from(6, replay(&[0, 25, 26, 51, 52, 61])).unwrap();
-        assert_eq!(out, "AZaz09");
-    }
-
-    #[test]
-    fn alphanumeric_from_wraps_bytes_at_62_and_keeps_247_as_the_last_accepted() {
-        let out = alphanumeric_from(4, replay(&[62, 63, 124, 247])).unwrap();
-        assert_eq!(out, "ABA9");
-    }
-
-    #[test]
-    fn alphanumeric_from_drops_bytes_from_248_up_instead_of_mapping_them() {
-        // 248..=255 are rejected; only the surrounding 0 and 1 produce output.
-        let out = alphanumeric_from(2, replay(&[248, 0, 255, 1, 250])).unwrap();
-        assert_eq!(out, "AB");
-    }
-
-    #[test]
-    fn alphanumeric_from_refills_when_a_chunk_is_mostly_rejected() {
-        // Every chunk is 63 rejected bytes then one accepted 'A'.
-        let mut chunk = vec![255u8; 63];
-        chunk.push(0);
-        let out = alphanumeric_from(5, replay(&chunk)).unwrap();
-        assert_eq!(out, "AAAAA");
-    }
-
-    #[test]
-    fn alphanumeric_from_stops_at_exactly_len_even_mid_chunk() {
-        let out = alphanumeric_from(3, replay(&[0, 1, 2, 3, 4, 5])).unwrap();
-        assert_eq!(out, "ABC");
-    }
-
-    #[test]
-    fn alphanumeric_from_zero_len_asks_for_no_bytes() {
+    fn alphanumeric_from_maps_bytes_by_rejection_sampling() {
+        let mut refill = vec![255u8; 63];
+        refill.push(0);
+        let cases: [(&str, usize, Vec<u8>, &str); 5] = [
+            // 0 -> 'A', 25 -> 'Z', 26 -> 'a', 51 -> 'z', 52 -> '0', 61 -> '9'.
+            ("alphabet order", 6, vec![0, 25, 26, 51, 52, 61], "AZaz09"),
+            // 247 is the last byte accepted (62 * 4 - 1).
+            ("wraps at 62", 4, vec![62, 63, 124, 247], "ABA9"),
+            ("drops 248 and up", 2, vec![248, 0, 255, 1, 250], "AB"),
+            ("refills rejected chunks", 5, refill, "AAAAA"),
+            ("stops mid-chunk at len", 3, vec![0, 1, 2, 3, 4, 5], "ABC"),
+        ];
+        for (name, len, bytes, want) in cases {
+            assert_eq!(
+                alphanumeric_from(len, replay(&bytes)).unwrap(),
+                want,
+                "{name}"
+            );
+        }
+        // Zero length reads nothing; a source failure propagates.
         let mut calls = 0;
         let out = alphanumeric_from(0, |_| {
             calls += 1;
@@ -901,587 +950,386 @@ mod tests {
         })
         .unwrap();
         assert_eq!((out.as_str(), calls), ("", 0));
-    }
-
-    #[test]
-    fn alphanumeric_from_propagates_a_source_failure() {
         let err = alphanumeric_from(4, |_| Err(io::Error::other("no entropy"))).unwrap_err();
         assert_eq!(err.to_string(), "no entropy");
     }
 
-    #[test]
-    fn successive_pkce_pairs_and_states_are_not_identical() {
-        let a = generate_pkce().unwrap();
-        let b = generate_pkce().unwrap();
-        assert_ne!(a.code_verifier, b.code_verifier);
-        assert_ne!(generate_state().unwrap(), generate_state().unwrap());
-    }
+    // --- Authorize URL and client_id ---
 
     #[test]
-    fn state_value_is_32_alphanumeric_chars() {
-        let state = generate_state().unwrap();
-        assert_eq!(state.len(), 32);
-        assert!(state.chars().all(|c| c.is_ascii_alphanumeric()));
-    }
-
-    // --- Authorize URL (item 5: sanity-checkable before any real login) ---
-
-    #[test]
-    fn authorize_url_contains_the_expected_query_parameters() {
-        let url = authorize_url(
-            "test-client-id-not-real",
-            8734,
-            "test-challenge-value",
-            "test-state-value",
-        );
-        assert!(url.starts_with(AUTHORIZE_URL));
-        assert!(url.contains("response_type=code"));
-        assert!(url.contains("client_id=test-client-id-not-real"));
-        assert!(url.contains("code_challenge=test-challenge-value"));
-        assert!(url.contains("code_challenge_method=plain"));
-        assert!(url.contains("state=test-state-value"));
-        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8734%2Fcallback"));
-    }
-
-    /// A default `Config` yields an authorize URL with `DEFAULT_CLIENT_ID`
-    /// and the registered redirect URL.
-    #[test]
-    fn print_real_default_authorize_url_from_zero_config() {
-        let config = Config::default();
-        let client_id = resolve_client_id(&config);
-        let pkce = generate_pkce().unwrap();
-        let state = generate_state().unwrap();
-        let url = authorize_url(
-            client_id,
-            config.mal.redirect_port,
-            &pkce.code_challenge,
-            &state,
-        );
-        println!("real, zero-config default authorize URL:\n{url}");
-
-        assert!(url.contains("client_id=1c0e2546c3b0f9e8cfd215ba17fd0b15"));
-        assert!(url.contains("redirect_uri=http%3A%2F%2F127.0.0.1%3A8734%2Fcallback"));
-    }
-
-    #[test]
-    fn percent_encode_round_trips_through_percent_decode() {
-        let input = "http://127.0.0.1:8734/callback";
-        assert_eq!(percent_decode(&percent_encode(input)), input);
-    }
-
-    // --- Local callback listener: state-mismatch rejection (CSRF guard) ---
-
-    fn send_raw_callback(addr: SocketAddr, query: &str) {
-        if let Ok(mut stream) = TcpStream::connect(addr) {
-            let _ = stream.write_all(
-                format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_bytes(),
-            );
-            // Drain the response so the connection closes cleanly.
-            let mut buf = [0u8; 512];
-            use std::io::Read;
-            let _ = stream.read(&mut buf);
-        }
-    }
-
-    #[test]
-    fn state_mismatch_is_rejected_and_listener_keeps_waiting() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let expected_state = "correct-state-value";
-
-        let result: Arc<Mutex<Option<Result<CallbackOutcome, ListenError>>>> =
-            Arc::new(Mutex::new(None));
-        let result_clone = Arc::clone(&result);
-        let expected_state_owned = expected_state.to_string();
-        let handle = thread::spawn(move || {
-            let outcome =
-                listen_for_callback(&listener, &expected_state_owned, Duration::from_secs(5));
-            *result_clone.lock().unwrap() = Some(outcome);
-        });
-
-        // Wrong state first: if it were accepted, the outcome below would
-        // carry its code instead of the real one.
-        send_raw_callback(addr, "code=irrelevant&state=wrong-state-value");
-
-        // Correct state: now it should resolve, with the real code.
-        send_raw_callback(addr, "code=real-code-value&state=correct-state-value");
-        handle.join().unwrap();
-
-        let outcome = result.lock().unwrap().take().unwrap();
+    fn authorize_url_carries_pkce_plain_query_with_encoded_redirect() {
         assert_eq!(
-            outcome.unwrap(),
-            CallbackOutcome::Code("real-code-value".to_string())
-        );
-    }
-
-    #[test]
-    fn denied_callback_stops_listening_immediately_with_the_error_reason() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-
-        let handle = thread::spawn(move || {
-            listen_for_callback(&listener, "expected-state", Duration::from_secs(5))
-        });
-
-        send_raw_callback(addr, "error=access_denied&state=expected-state");
-        let outcome = handle.join().unwrap().unwrap();
-        assert_eq!(
-            outcome,
-            CallbackOutcome::Denied("access_denied".to_string())
-        );
-    }
-
-    #[test]
-    fn listener_times_out_with_no_callback() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let start = Instant::now();
-        let outcome = listen_for_callback(&listener, "state", Duration::from_millis(200));
-        assert!(matches!(outcome, Err(ListenError::Timeout)));
-        assert!(start.elapsed() >= Duration::from_millis(200));
-    }
-
-    // --- Token storage: atomic write, 0600 permissions ---
-
-    #[test]
-    fn write_then_read_token_round_trips() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let token = TokenRecord {
-            access_token: "fake-access-token-not-real".to_string(),
-            refresh_token: "fake-refresh-token-not-real".to_string(),
-            expires_at: 1_700_003_600,
-        };
-        write_token(&path, &token).unwrap();
-        let reread = read_token(&path).unwrap().unwrap();
-        assert_eq!(reread, token);
-    }
-
-    #[test]
-    fn read_missing_token_file_returns_none_not_an_error() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        assert_eq!(read_token(&path).unwrap(), None);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_token_sets_0600_permissions() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "fake-access-token-not-real".to_string(),
-                refresh_token: "fake-refresh-token-not-real".to_string(),
-                expires_at: 0,
-            },
-        )
-        .unwrap();
-
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "expected owner-only read/write, got {mode:o}");
-    }
-
-    #[test]
-    fn write_leaves_no_stray_temp_files() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "a".to_string(),
-                refresh_token: "b".to_string(),
-                expires_at: 1,
-            },
-        )
-        .unwrap();
-        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
-        assert_eq!(entries.len(), 1);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn write_replaces_via_rename_not_in_place_mutation() {
-        use std::os::unix::fs::MetadataExt;
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let make = |suffix: &str| TokenRecord {
-            access_token: format!("a-{suffix}"),
-            refresh_token: format!("r-{suffix}"),
-            expires_at: 1,
-        };
-        write_token(&path, &make("first")).unwrap();
-        let inode_before = std::fs::metadata(&path).unwrap().ino();
-        write_token(&path, &make("second")).unwrap();
-        let inode_after = std::fs::metadata(&path).unwrap().ino();
-        assert_ne!(inode_before, inode_after);
-    }
-
-    // --- Token-expiry-triggers-refresh logic (mockable HTTP layer) ---
-
-    struct FakeClient {
-        response: Result<HttpResponse, String>,
-    }
-
-    impl MalHttpClient for FakeClient {
-        fn post_form(
-            &self,
-            _url: &str,
-            _params: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            match &self.response {
-                Ok(HttpResponse { status, body }) => Ok(HttpResponse {
-                    status: *status,
-                    body: body.clone(),
-                }),
-                Err(msg) => Err(HttpError(msg.clone())),
-            }
-        }
-
-        // Tests here only use `post_form`; the data-API methods panic so
-        // an unexpected call fails loudly.
-        fn get(
-            &self,
-            _url: &str,
-            _bearer_token: &str,
-            _query: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            unimplemented!(
-                "FakeClient (mal.rs tests) does not support get — see sync.rs's own fakes"
+            authorize_url("cid", 8734, "challenge", "st").strip_prefix(AUTHORIZE_URL),
+            Some(
+                "?response_type=code&client_id=cid&code_challenge=challenge\
+                 &code_challenge_method=plain&state=st\
+                 &redirect_uri=http%3A%2F%2F127.0.0.1%3A8734%2Fcallback"
             )
-        }
-
-        fn patch_form(
-            &self,
-            _url: &str,
-            _bearer_token: &str,
-            _params: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            unimplemented!(
-                "FakeClient (mal.rs tests) does not support patch_form — see sync.rs's own fakes"
-            )
-        }
-    }
-
-    fn fake_success_body(access: &str, refresh: &str, expires_in: u64) -> String {
-        format!(
-            r#"{{"token_type":"Bearer","expires_in":{expires_in},"access_token":"{access}","refresh_token":"{refresh}"}}"#
-        )
-    }
-
-    // --- client_id resolution: built-in default vs. configured override ---
-
-    #[test]
-    fn resolve_client_id_uses_the_built_in_default_when_config_is_empty() {
-        let config = Config::default();
-        assert_eq!(
-            config.mal.client_id, "",
-            "sanity: default config has no override"
         );
-        assert_eq!(resolve_client_id(&config), DEFAULT_CLIENT_ID);
     }
 
     #[test]
-    fn resolve_client_id_uses_the_configured_override_when_present() {
+    fn percent_decode_inverts_percent_encode() {
+        for input in ["http://127.0.0.1:8734/callback", "a b&c=d/é~-._", ""] {
+            assert_eq!(percent_decode(&percent_encode(input)), input);
+        }
+    }
+
+    #[test]
+    fn resolve_client_id_prefers_config_override_over_public_default() {
         let mut config = Config::default();
+        assert_eq!(
+            resolve_client_id(&config),
+            "1c0e2546c3b0f9e8cfd215ba17fd0b15"
+        );
         config.mal.client_id = "users-own-registered-client-id".to_string();
         assert_eq!(resolve_client_id(&config), "users-own-registered-client-id");
     }
 
-    #[test]
-    fn not_configured_when_client_id_is_empty() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let client = FakeClient {
-            response: Ok(HttpResponse {
-                status: 200,
-                body: String::new(),
-            }),
-        };
-        let status = token_status(&client, &path, "", 1_000);
-        assert_eq!(status, TokenStatus::NotConfigured);
+    // --- Local callback listener ---
+
+    fn send_raw_callback(addr: SocketAddr, query: &str) {
+        use std::io::Read;
+        if let Ok(mut stream) = TcpStream::connect(addr) {
+            let req = format!("GET /callback?{query} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            let _ = stream.write_all(req.as_bytes());
+            let _ = stream.read(&mut [0u8; 512]);
+        }
     }
 
     #[test]
-    fn not_logged_in_when_no_token_file_exists() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let client = FakeClient {
-            response: Ok(HttpResponse {
-                status: 200,
-                body: String::new(),
-            }),
-        };
-        let status = token_status(&client, &path, "some-client-id", 1_000);
-        assert_eq!(status, TokenStatus::NotLoggedIn);
-    }
-
-    #[test]
-    fn valid_unexpired_token_needs_no_refresh_and_makes_no_network_call() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let now = 1_000;
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "still-good".to_string(),
-                refresh_token: "unused".to_string(),
-                expires_at: now + EXPIRY_SAFETY_MARGIN_SECS + 500,
-            },
-        )
-        .unwrap();
-        // A client that errors if ever called — proves no network call
-        // happens for a token that isn't near expiry.
-        let client = FakeClient {
-            response: Err("must not be called".to_string()),
-        };
-        let status = token_status(&client, &path, "client-id", now);
-        assert_eq!(
-            status,
-            TokenStatus::Valid {
-                expires_in_secs: EXPIRY_SAFETY_MARGIN_SECS + 500
+    fn listener_resolves_by_state_and_error_or_times_out() {
+        let code = |c: &str| Some(CallbackOutcome::Code(c.to_string()));
+        let cases: [(&str, Vec<&str>, Option<CallbackOutcome>); 3] = [
+            // A wrong state is ignored; the listener keeps waiting for the real one.
+            (
+                "state mismatch",
+                vec!["code=x&state=wrong", "code=real&state=expected"],
+                code("real"),
+            ),
+            (
+                "denied",
+                vec!["error=access_denied&state=expected"],
+                Some(CallbackOutcome::Denied("access_denied".to_string())),
+            ),
+            ("no callback", vec![], None),
+        ];
+        for (name, queries, want) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let wait = Duration::from_millis(if want.is_some() { 5000 } else { 200 });
+            let start = Instant::now();
+            let handle = thread::spawn(move || listen_for_callback(&listener, "expected", wait));
+            for q in queries {
+                send_raw_callback(addr, q);
             }
+            assert_eq!(handle.join().unwrap().ok(), want, "{name}");
+            if want.is_none() {
+                assert!(
+                    start.elapsed() >= wait,
+                    "{name}: returned before the timeout"
+                );
+            }
+        }
+    }
+
+    // --- Token storage ---
+
+    #[test]
+    fn token_file_round_trips_and_missing_file_reads_as_none() {
+        let dir = crate::testutil::tempdir().unwrap();
+        let path = dir.path().join("mal_token.toml");
+        assert_eq!(read_token(&path).unwrap(), None);
+        let t = token("fake-access", "fake-refresh", 1_700_003_600);
+        write_token(&path, &t).unwrap();
+        assert_eq!(read_token(&path).unwrap(), Some(t));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn token_write_is_private_atomic_and_leaves_no_temp_files() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let dir = crate::testutil::tempdir().unwrap();
+        let path = dir.path().join("mal_token.toml");
+        write_token(&path, &token("a1", "r1", 1)).unwrap();
+        let inode_before = std::fs::metadata(&path).unwrap().ino();
+        write_token(&path, &token("a2", "r2", 1)).unwrap();
+        let meta = std::fs::metadata(&path).unwrap();
+
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        // Replaced by rename, not mutated in place.
+        assert_ne!(meta.ino(), inode_before);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn token_debug_redacts_secrets_but_shows_expiry() {
+        assert_eq!(
+            format!("{:?}", token("secret-a", "secret-r", 1)),
+            "TokenRecord { access_token: \"<redacted>\", refresh_token: \"<redacted>\", expires_at: 1 }"
         );
     }
 
-    #[test]
-    fn expiring_token_triggers_refresh_and_persists_the_new_token() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let now = 1_000;
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "about-to-expire".to_string(),
-                refresh_token: "old-refresh".to_string(),
-                expires_at: now + 10, // within the 60s safety margin
+    // --- Expiry-triggered refresh ---
+
+    /// What the token file holds after the call.
+    #[derive(Debug, PartialEq, Clone, Copy)]
+    enum Stored {
+        /// The pre-existing token, untouched.
+        Kept,
+        /// The pair the token endpoint issued.
+        Renewed,
+        Absent,
+    }
+
+    struct StatusCase {
+        name: &'static str,
+        client_id: &'static str,
+        /// Expiry of the stored token; `None` means no token file.
+        expiry: Option<u64>,
+        reply: Reply,
+        want: TokenStatus,
+        stored: Stored,
+    }
+
+    const NOW: u64 = 1_000;
+    const MARGIN: u64 = EXPIRY_SAFETY_MARGIN_SECS;
+
+    /// An expiring token whose refresh succeeds; rows override what differs.
+    fn status_base() -> StatusCase {
+        StatusCase {
+            name: "",
+            client_id: "cid",
+            expiry: Some(NOW + 10),
+            reply: granted("new-access", "new-refresh", 3600),
+            want: TokenStatus::Refreshed {
+                expires_in_secs: 3600,
             },
-        )
-        .unwrap();
-        let client = FakeClient {
-            response: Ok(HttpResponse {
-                status: 200,
-                body: fake_success_body("new-access", "new-refresh", 3600),
-            }),
-        };
-        let status = token_status(&client, &path, "client-id", now);
-        assert_eq!(
-            status,
-            TokenStatus::Refreshed {
-                expires_in_secs: 3600
+            stored: Stored::Renewed,
+        }
+    }
+
+    #[test]
+    fn token_status_refreshes_only_near_expiry_and_keeps_dead_tokens() {
+        let never = || Err("must not be called".to_string());
+        let cases = [
+            StatusCase {
+                name: "empty client id",
+                client_id: "",
+                expiry: Some(NOW + 500),
+                reply: never(),
+                want: TokenStatus::NotConfigured,
+                stored: Stored::Kept,
+            },
+            StatusCase {
+                name: "no token file",
+                expiry: None,
+                reply: never(),
+                want: TokenStatus::NotLoggedIn,
+                stored: Stored::Absent,
+                ..status_base()
+            },
+            StatusCase {
+                name: "one second beyond the margin",
+                expiry: Some(NOW + MARGIN + 1),
+                reply: never(),
+                want: TokenStatus::Valid {
+                    expires_in_secs: MARGIN + 1,
+                },
+                stored: Stored::Kept,
+                ..status_base()
+            },
+            StatusCase {
+                name: "exactly at the margin",
+                expiry: Some(NOW + MARGIN),
+                ..status_base()
+            },
+            StatusCase {
+                name: "expiring",
+                ..status_base()
+            },
+            // A rejected refresh never overwrites the dead token.
+            StatusCase {
+                name: "refresh rejected",
+                expiry: Some(NOW),
+                reply: rejected(),
+                want: TokenStatus::RefreshRejected(String::new()),
+                stored: Stored::Kept,
+                ..status_base()
+            },
+            StatusCase {
+                name: "transport failure",
+                expiry: Some(NOW),
+                reply: Err("refused".to_string()),
+                want: TokenStatus::NetworkError(String::new()),
+                stored: Stored::Kept,
+                ..status_base()
+            },
+        ];
+        for c in cases {
+            let dir = crate::testutil::tempdir().unwrap();
+            let path = dir.path().join("mal_token.toml");
+            let old = c.expiry.map(|e| token("old-access", "old-refresh", e));
+            if let Some(t) = &old {
+                write_token(&path, t).unwrap();
             }
-        );
-        let persisted = read_token(&path).unwrap().unwrap();
-        assert_eq!(persisted.access_token, "new-access");
-        assert_eq!(persisted.refresh_token, "new-refresh");
-        assert_eq!(persisted.expires_at, now + 3600);
-    }
-
-    #[test]
-    fn rejected_refresh_is_distinguished_from_a_network_error() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let now = 1_000;
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "expired".to_string(),
-                refresh_token: "dead-refresh-token".to_string(),
-                expires_at: now,
-            },
-        )
-        .unwrap();
-        let client = FakeClient {
-            response: Ok(HttpResponse {
-                status: 400,
-                body: r#"{"error":"invalid_grant"}"#.to_string(),
-            }),
-        };
-        let status = token_status(&client, &path, "client-id", now);
-        assert!(matches!(status, TokenStatus::RefreshRejected(_)));
-
-        // The stored (dead) token must be untouched — a rejected refresh
-        // never overwrites it, so the exact failure reason stays
-        // reproducible and `sync login` remains the one way out.
-        let persisted = read_token(&path).unwrap().unwrap();
-        assert_eq!(persisted.refresh_token, "dead-refresh-token");
-    }
-
-    #[test]
-    fn transport_failure_is_a_network_error_not_a_rejection() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = dir.path().join("mal_token.toml");
-        let now = 1_000;
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "expired".to_string(),
-                refresh_token: "some-refresh-token".to_string(),
-                expires_at: now,
-            },
-        )
-        .unwrap();
-        let client = FakeClient {
-            response: Err("connection refused".to_string()),
-        };
-        let status = token_status(&client, &path, "client-id", now);
-        assert!(matches!(status, TokenStatus::NetworkError(_)));
+            let client = FakeMal::new("", 401, c.reply);
+            // Error messages are transport detail; compare the variant only.
+            let got = match token_status(&client, &path, c.client_id, NOW) {
+                TokenStatus::RefreshRejected(_) => TokenStatus::RefreshRejected(String::new()),
+                TokenStatus::NetworkError(_) => TokenStatus::NetworkError(String::new()),
+                other => other,
+            };
+            assert_eq!(got, c.want, "{}", c.name);
+            let stored = match c.stored {
+                Stored::Kept => old,
+                Stored::Renewed => Some(token("new-access", "new-refresh", NOW + 3600)),
+                Stored::Absent => None,
+            };
+            assert_eq!(
+                read_token(&path).unwrap(),
+                stored,
+                "{}: stored token",
+                c.name
+            );
+        }
     }
 
     // --- 401 recovery: the clock says valid, MAL says expired ---
 
-    /// Data API accepts only `valid_bearer`; the token endpoint answers
-    /// `refresh_response`. Records every bearer seen and the post count.
-    struct StaleTokenClient {
+    #[derive(Clone, Copy)]
+    enum Call {
+        Get,
+        Patch,
+    }
+
+    struct RecoveryCase {
+        name: &'static str,
+        /// The only bearer the data API accepts.
         valid_bearer: &'static str,
-        refresh_response: Result<HttpResponse, String>,
-        bearers_seen: std::cell::RefCell<Vec<String>>,
-        posts: std::cell::Cell<u32>,
+        /// Status the data API answers for any other bearer.
+        reject: u16,
+        reply: Reply,
+        calls: Vec<Call>,
+        /// Per call: the HTTP status, or the transport error message.
+        results: Vec<Result<u16, &'static str>>,
+        /// Bearers the data API saw, in order; `None` leaves them unchecked.
+        bearers: Option<Vec<&'static str>>,
+        posts: u32,
+        refresh_failed: bool,
+        stored: Stored,
     }
 
-    impl StaleTokenClient {
-        fn new(valid_bearer: &'static str, refresh_response: Result<HttpResponse, String>) -> Self {
-            Self {
-                valid_bearer,
-                refresh_response,
-                bearers_seen: Default::default(),
-                posts: Default::default(),
-            }
-        }
-
-        fn data_response(&self, bearer: &str) -> Result<HttpResponse, HttpError> {
-            self.bearers_seen.borrow_mut().push(bearer.to_string());
-            if bearer == self.valid_bearer {
-                Ok(HttpResponse {
-                    status: 200,
-                    body: "{}".to_string(),
-                })
-            } else {
-                Ok(HttpResponse {
-                    status: 401,
-                    body: r#"{"error":"invalid_token"}"#.to_string(),
-                })
-            }
-        }
-    }
-
-    impl MalHttpClient for StaleTokenClient {
-        fn post_form(
-            &self,
-            _url: &str,
-            _params: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            self.posts.set(self.posts.get() + 1);
-            match &self.refresh_response {
-                Ok(r) => Ok(HttpResponse {
-                    status: r.status,
-                    body: r.body.clone(),
-                }),
-                Err(m) => Err(HttpError(m.clone())),
-            }
-        }
-
-        fn get(
-            &self,
-            _url: &str,
-            bearer_token: &str,
-            _query: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            self.data_response(bearer_token)
-        }
-
-        fn patch_form(
-            &self,
-            _url: &str,
-            bearer_token: &str,
-            _params: &[(&str, &str)],
-        ) -> Result<HttpResponse, HttpError> {
-            self.data_response(bearer_token)
+    /// One stale-bearer GET that refreshes and succeeds; rows override what differs.
+    fn recovery_base() -> RecoveryCase {
+        RecoveryCase {
+            name: "",
+            valid_bearer: "fresh",
+            reject: 401,
+            reply: granted("fresh", "new-refresh", 3600),
+            calls: vec![Call::Get],
+            results: vec![Ok(200)],
+            bearers: None,
+            posts: 1,
+            refresh_failed: false,
+            stored: Stored::Renewed,
         }
     }
 
-    fn stale_token_file(dir: &Path) -> PathBuf {
-        let path = dir.join("mal_token.toml");
-        write_token(
-            &path,
-            &TokenRecord {
-                access_token: "stale".to_string(),
-                refresh_token: "old-refresh".to_string(),
-                expires_at: u64::MAX / 2, // the clock claims it is valid
+    #[test]
+    fn refresh_on_401_client_retries_once_and_reuses_or_keeps_the_token() {
+        let cases = [
+            RecoveryCase {
+                name: "stale token refreshes and retries",
+                bearers: Some(vec!["stale", "fresh"]),
+                ..recovery_base()
             },
-        )
-        .unwrap();
-        path
-    }
+            RecoveryCase {
+                name: "later calls reuse the refreshed token",
+                calls: vec![Call::Get, Call::Patch],
+                results: vec![Ok(200), Ok(200)],
+                bearers: Some(vec!["stale", "fresh", "fresh"]),
+                ..recovery_base()
+            },
+            // A dead refresh token is tried once; the 401 comes back.
+            RecoveryCase {
+                name: "rejected refresh",
+                reply: rejected(),
+                calls: vec![Call::Get, Call::Get],
+                results: vec![Ok(401), Ok(401)],
+                refresh_failed: true,
+                stored: Stored::Kept,
+                ..recovery_base()
+            },
+            RecoveryCase {
+                name: "transport failure is not a dead token",
+                reply: Err("down".to_string()),
+                results: vec![Err("down")],
+                stored: Stored::Kept,
+                ..recovery_base()
+            },
+            RecoveryCase {
+                name: "still 401 after a refresh",
+                valid_bearer: "never-issued",
+                results: vec![Ok(401)],
+                bearers: Some(vec!["stale", "fresh"]),
+                ..recovery_base()
+            },
+            RecoveryCase {
+                name: "non-401 failure never refreshes",
+                reject: 403,
+                results: vec![Ok(403)],
+                bearers: Some(vec!["stale"]),
+                posts: 0,
+                stored: Stored::Kept,
+                ..recovery_base()
+            },
+        ];
+        for c in cases {
+            let dir = crate::testutil::tempdir().unwrap();
+            let path = dir.path().join("mal_token.toml");
+            // The clock claims the stored token is valid.
+            write_token(&path, &token("stale", "old-refresh", u64::MAX / 2)).unwrap();
+            let inner = FakeMal::new(c.valid_bearer, c.reject, c.reply);
+            let client = RefreshOn401Client::new(&inner, path.clone(), "cid");
 
-    fn refresh_ok() -> Result<HttpResponse, String> {
-        Ok(HttpResponse {
-            status: 200,
-            body: fake_success_body("fresh", "new-refresh", 3600),
-        })
+            let got: Vec<Result<u16, String>> = c
+                .calls
+                .iter()
+                .map(|call| match call {
+                    Call::Get => client.get("https://x/a", "stale", &[]),
+                    Call::Patch => client.patch_form("https://x/b", "stale", &[]),
+                })
+                .map(|r| r.map(|r| r.status).map_err(|e| e.0))
+                .collect();
+            let want: Vec<Result<u16, String>> = c
+                .results
+                .iter()
+                .map(|r| r.map_err(str::to_string))
+                .collect();
+            assert_eq!(got, want, "{}: results", c.name);
+            if let Some(b) = &c.bearers {
+                assert_eq!(*inner.bearers_seen.borrow(), *b, "{}: bearers", c.name);
+            }
+            assert_eq!(inner.posts.get(), c.posts, "{}: refresh posts", c.name);
+            assert_eq!(client.refresh_failed(), c.refresh_failed, "{}", c.name);
+            // A renewed token's expiry is clock-derived; compare the pair only.
+            let stored = read_token(&path).unwrap().unwrap();
+            let want_pair = match c.stored {
+                Stored::Renewed => ("fresh", "new-refresh"),
+                _ => ("stale", "old-refresh"),
+            };
+            assert_eq!(
+                (stored.access_token.as_str(), stored.refresh_token.as_str()),
+                want_pair,
+                "{}: stored token",
+                c.name
+            );
+        }
     }
 
     #[test]
-    fn data_call_with_stale_token_refreshes_retries_and_persists_the_new_pair() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let inner = StaleTokenClient::new("fresh", refresh_ok());
-        let client = RefreshOn401Client::new(&inner, path.clone(), "client-id");
-
-        let resp = client.get("https://x/list", "stale", &[]).unwrap();
-
-        assert_eq!(resp.status, 200);
-        assert_eq!(*inner.bearers_seen.borrow(), vec!["stale", "fresh"]);
-        assert_eq!(inner.posts.get(), 1);
-        let persisted = read_token(&path).unwrap().unwrap();
-        assert_eq!(persisted.access_token, "fresh");
-        assert_eq!(persisted.refresh_token, "new-refresh");
-        assert!(!client.refresh_failed());
-    }
-
-    #[test]
-    fn later_calls_reuse_the_refreshed_token_without_another_refresh() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let inner = StaleTokenClient::new("fresh", refresh_ok());
-        let client = RefreshOn401Client::new(&inner, path, "client-id");
-
-        client.get("https://x/a", "stale", &[]).unwrap();
-        let resp = client.patch_form("https://x/b", "stale", &[]).unwrap();
-
-        assert_eq!(resp.status, 200);
-        assert_eq!(
-            *inner.bearers_seen.borrow(),
-            vec!["stale", "fresh", "fresh"]
-        );
-        assert_eq!(inner.posts.get(), 1);
-    }
-
-    #[test]
-    fn rejected_refresh_returns_the_401_and_leaves_the_stored_token_untouched() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let inner = StaleTokenClient::new(
-            "fresh",
-            Ok(HttpResponse {
-                status: 400,
-                body: r#"{"error":"invalid_grant"}"#.to_string(),
-            }),
-        );
-        let client = RefreshOn401Client::new(&inner, path.clone(), "client-id");
-
-        let first = client.get("https://x/a", "stale", &[]).unwrap();
-        let second = client.get("https://x/b", "stale", &[]).unwrap();
-
-        assert_eq!((first.status, second.status), (401, 401));
-        assert!(client.refresh_failed());
-        assert_eq!(inner.posts.get(), 1, "a dead refresh token is tried once");
-        assert_eq!(read_token(&path).unwrap().unwrap().access_token, "stale");
-    }
-
-    #[test]
-    fn transport_errors_display_as_short_cant_reach_message() {
+    fn transport_errors_display_as_cant_reach_message() {
         assert_eq!(
             TokenExchangeError::Transport("timed out".to_string()).to_string(),
             "can't reach MyAnimeList: timed out"
@@ -1492,88 +1340,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn transport_failure_during_401_refresh_is_an_error_not_a_dead_token() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let inner = StaleTokenClient::new("fresh", Err("connection failed".to_string()));
-        let client = RefreshOn401Client::new(&inner, path.clone(), "client-id");
-
-        let err = client.get("https://x/a", "stale", &[]).err().unwrap();
-
-        assert_eq!(err.0, "connection failed");
-        assert!(!client.refresh_failed());
-        assert_eq!(read_token(&path).unwrap().unwrap().access_token, "stale");
-    }
-
-    #[test]
-    fn still_unauthorized_after_a_refresh_is_returned_without_a_second_refresh() {
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let inner = StaleTokenClient::new("never-issued", refresh_ok());
-        let client = RefreshOn401Client::new(&inner, path, "client-id");
-
-        let resp = client.get("https://x/a", "stale", &[]).unwrap();
-
-        assert_eq!(resp.status, 401);
-        assert_eq!(inner.posts.get(), 1);
-        assert_eq!(*inner.bearers_seen.borrow(), vec!["stale", "fresh"]);
-    }
-
-    #[test]
-    fn non_401_failures_never_trigger_a_refresh() {
-        struct Forbidden;
-        impl MalHttpClient for Forbidden {
-            fn post_form(&self, _: &str, _: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
-                panic!("must not refresh on 403");
-            }
-            fn get(&self, _: &str, _: &str, _: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
-                Ok(HttpResponse {
-                    status: 403,
-                    body: "forbidden".to_string(),
-                })
-            }
-            fn patch_form(
-                &self,
-                _: &str,
-                _: &str,
-                _: &[(&str, &str)],
-            ) -> Result<HttpResponse, HttpError> {
-                unreachable!()
-            }
-        }
-        let dir = crate::testutil::tempdir().unwrap();
-        let path = stale_token_file(dir.path());
-        let client = RefreshOn401Client::new(&Forbidden, path, "client-id");
-
-        let resp = client.get("https://x/a", "stale", &[]).unwrap();
-
-        assert_eq!(resp.status, 403);
-    }
-
-    #[test]
-    fn token_debug_output_never_contains_the_raw_secret_values() {
-        let token = TokenRecord {
-            access_token: "super-secret-access-token".to_string(),
-            refresh_token: "super-secret-refresh-token".to_string(),
-            expires_at: 1,
-        };
-        let debug = format!("{token:?}");
-        assert!(!debug.contains("super-secret-access-token"));
-        assert!(!debug.contains("super-secret-refresh-token"));
-        assert!(debug.contains("<redacted>"));
-    }
-
-    // --- Real network smoke test: CurlClient's TLS backend is actually wired up ---
+    // --- Real network smoke tests ---
 
     /// The real client's TLS backend works: garbage credentials still get an
-    /// HTTP rejection from MAL rather than a transport error. The fake
-    /// client used elsewhere can't catch this. Harmless, but a live call.
+    /// HTTP rejection from MAL rather than a transport error.
     #[test]
     #[ignore = "makes a real (but harmless — garbage credentials, no login) network call to MyAnimeList"]
     fn real_curl_client_actually_reaches_mal_over_https() {
-        let client = CurlClient;
-        let result = client.post_form(
+        let result = CurlClient.post_form(
             TOKEN_URL,
             &[
                 ("client_id", "not-a-real-client-id"),
@@ -1584,18 +1358,12 @@ mod tests {
             ],
         );
         match result {
-            Ok(resp) => {
-                println!("real MAL response: HTTP {} — {}", resp.status, resp.body);
-                assert!(
-                    resp.status >= 400,
-                    "expected MAL to reject garbage credentials, got HTTP {}",
-                    resp.status
-                );
-            }
-            Err(e) => panic!(
-                "expected a real HTTP response (even a rejection) from MAL, got a \
-                 transport-level failure instead — curl's TLS may be broken: {e}"
+            Ok(resp) => assert!(
+                resp.status >= 400,
+                "expected rejection, got {}",
+                resp.status
             ),
+            Err(e) => panic!("expected an HTTP response from MAL, got a transport failure: {e}"),
         }
     }
 
@@ -1605,8 +1373,7 @@ mod tests {
     #[test]
     #[ignore = "makes a real (but harmless — fake code, no login) network call to MyAnimeList"]
     fn default_client_id_authenticates_without_a_client_secret() {
-        let client = CurlClient;
-        let result = client
+        let result = CurlClient
             .post_form(
                 TOKEN_URL,
                 &[
@@ -1620,16 +1387,11 @@ mod tests {
                     ("redirect_uri", &redirect_uri(8734)),
                 ],
             )
-            .expect("expected a real HTTP response from MAL, not a transport failure");
-
-        println!(
-            "real MAL response: HTTP {} — {}",
-            result.status, result.body
-        );
+            .expect("expected an HTTP response from MAL, not a transport failure");
         assert!(
             !result.body.contains("invalid_client"),
-            "DEFAULT_CLIENT_ID was rejected at client authentication (invalid_client) — it \
-             likely has a client_secret assigned that this PKCE-only flow doesn't send. Got: {}",
+            "DEFAULT_CLIENT_ID rejected at client authentication; it likely has a \
+             client_secret assigned that this PKCE-only flow doesn't send. Got: {}",
             result.body
         );
     }
