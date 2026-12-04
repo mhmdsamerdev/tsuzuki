@@ -173,24 +173,22 @@ pub(crate) fn scan_script_log_full(
     resolved: &[ResolvedRoot],
     home: Option<&Path>,
 ) -> ScriptLogScan {
+    let paths: Vec<PathBuf> = dirs
+        .iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flat_map(|read_dir| read_dir.flatten().map(|entry| entry.path()))
+        .collect();
+
     let mut files = Vec::new();
     let mut streams = Vec::new();
-    for dir in dirs {
-        let Ok(read_dir) = fs::read_dir(dir) else {
-            continue;
-        };
-        for entry in read_dir.flatten() {
-            if let Some(parsed) = parse_entry_file(&entry.path()) {
-                if parsed.title.is_some() {
-                    streams.push(parsed);
-                } else {
-                    files.push(parsed);
-                }
-            }
+    for (key, entry) in read_entries(&paths, home) {
+        match key {
+            Some(key) => files.push((key, entry)),
+            None => streams.push(entry),
         }
     }
 
-    let mut files = merge_freshest_wins(files, home);
+    let mut files = merge_freshest_wins(files);
     files.retain(|real_source, entry| {
         is_under_a_tracked_root(real_source, resolved)
             || logged_series(resolved, &entry.source_path).is_some()
@@ -293,13 +291,10 @@ pub(crate) fn is_under_a_tracked_root(real_source: &Path, resolved: &[ResolvedRo
 /// Keeps one entry per canonical source path: the one whose file has the
 /// newest mtime.
 fn merge_freshest_wins(
-    entries: Vec<ScriptLogEntry>,
-    home: Option<&Path>,
+    entries: Vec<(PathBuf, ScriptLogEntry)>,
 ) -> BTreeMap<PathBuf, ScriptLogEntry> {
     let mut by_path: BTreeMap<PathBuf, ScriptLogEntry> = BTreeMap::new();
-    let mut normalizer = Normalizer::new(home);
-    for entry in entries {
-        let key = normalizer.normalize(&entry.source_path);
+    for (key, entry) in entries {
         match by_path.get(&key) {
             Some(existing)
                 if (existing.mtime, &existing.source_path) >= (entry.mtime, &entry.source_path) => {
@@ -310,6 +305,51 @@ fn merge_freshest_wins(
         }
     }
     by_path
+}
+
+/// Entry files below this count are read on the calling thread.
+const PARALLEL_READ_MIN: usize = 128;
+/// Reads wait on the disk, not the CPU, so this doesn't follow the core count.
+const READ_THREADS: usize = 8;
+
+/// Parses each entry file; a stream entry (with a title) comes back with no
+/// key, a file entry with its canonical source path. Large logs are split
+/// across threads: a cold disk serves overlapping small reads far faster than
+/// one after another.
+fn read_entries(paths: &[PathBuf], home: Option<&Path>) -> Vec<(Option<PathBuf>, ScriptLogEntry)> {
+    let read_chunk = |chunk: &[PathBuf]| {
+        let mut normalizer = Normalizer::new(home);
+        chunk
+            .iter()
+            .filter_map(|path| parse_entry_file(path))
+            .map(|entry| {
+                let key = entry
+                    .title
+                    .is_none()
+                    .then(|| normalizer.normalize(&entry.source_path));
+                (key, entry)
+            })
+            .collect::<Vec<_>>()
+    };
+
+    if paths.len() < PARALLEL_READ_MIN {
+        return read_chunk(paths);
+    }
+    let chunk_size = paths.len().div_ceil(READ_THREADS);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = paths
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(|| read_chunk(chunk)))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| {
+                worker
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+            })
+            .collect()
+    })
 }
 
 /// Keeps one stream entry per title: the one whose file has the newest mtime.
@@ -681,6 +721,66 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn scan_script_log_full_reads_a_large_log_across_threads_like_a_small_one() {
+        let episodes: Vec<String> = (0..400)
+            .map(|n| format!("Anime/Show/ep{n:03}.mkv"))
+            .collect();
+        let touch: Vec<&str> = episodes.iter().map(String::as_str).collect();
+        let dir = layout(&touch, &[]);
+        let tmp = dir.path().to_string_lossy().into_owned();
+        let log = dir.path().join("log");
+        for (n, ep) in episodes.iter().enumerate() {
+            write(
+                &log.join(format!("e{n:03}")),
+                &q(ep, "100.0").replace('@', &tmp),
+                0,
+            );
+        }
+        // A fresher duplicate of ep007, a stream, a redirect and a malformed file.
+        write(
+            &log.join("dup"),
+            &q(&episodes[7], "555.0").replace('@', &tmp),
+            90,
+        );
+        write(
+            &log.join("stream"),
+            &st("http://x/1", "Show 1", "5.0", "quit"),
+            0,
+        );
+        write(&log.join("rd"), "# /x\nreason=redirect\n", 0);
+        write(&log.join("bad"), "garbage\n", 0);
+
+        let roots = roots_in(&dir, &["Anime"]);
+        let scan = scan_script_log_full(&[log], &resolve_roots(&roots, None), None);
+
+        let positions: BTreeMap<PathBuf, (Option<f64>, SystemTime)> = scan
+            .files
+            .into_iter()
+            .map(|(key, e)| (key, (e.position, e.mtime)))
+            .collect();
+        let want: BTreeMap<PathBuf, (Option<f64>, SystemTime)> = episodes
+            .iter()
+            .enumerate()
+            .map(|(n, ep)| {
+                let value = if n == 7 {
+                    (Some(555.0), at(90))
+                } else {
+                    (Some(100.0), at(0))
+                };
+                (fs::canonicalize(dir.path().join(ep)).unwrap(), value)
+            })
+            .collect();
+        assert_eq!(positions, want);
+        assert_eq!(
+            scan.streams
+                .iter()
+                .map(|e| e.title.clone())
+                .collect::<Vec<_>>(),
+            vec![Some("Show 1".to_string())]
+        );
     }
 
     struct UnderCase {

@@ -22,10 +22,12 @@ use std::time::{Duration, Instant};
 const WARM_BUDGET: Duration = Duration::from_millis(150);
 
 /// Upper bound for every cold-cache command's median, on the project's disk.
-const COLD_BUDGET: Duration = Duration::from_millis(1000);
+/// Over 15 runs on an NVMe laptop with btrfs the slowest command's median
+/// ranged 183-245 ms; before the log was read in parallel it was 317-367 ms.
+const COLD_BUDGET: Duration = Duration::from_millis(300);
 
 const WARM_RUNS: usize = 9;
-const COLD_RUNS: usize = 3;
+const COLD_RUNS: usize = 5;
 
 fn run(home: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_tsuzuki"))
