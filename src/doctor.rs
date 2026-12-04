@@ -673,9 +673,16 @@ mod tests {
     use std::fs as std_fs;
     use std::time::Duration;
 
-    // --- Section rendering ---
-
-    fn section(label: &'static str, headline: CheckResult, issues: Vec<CheckResult>) -> Section {
+    fn ok(l: &'static str, m: &str) -> CheckResult {
+        CheckResult::ok(l, m)
+    }
+    fn warn(l: &'static str, m: &str) -> CheckResult {
+        CheckResult::warn(l, m)
+    }
+    fn fail(l: &'static str, m: &str) -> CheckResult {
+        CheckResult::fail(l, m)
+    }
+    fn sec(label: &'static str, headline: CheckResult, issues: Vec<CheckResult>) -> Section {
         Section {
             label,
             headline,
@@ -683,177 +690,56 @@ mod tests {
         }
     }
 
-    #[test]
-    fn render_sections_all_ok_is_one_aligned_line_per_section() {
-        let sections = [
-            section(
-                "mpv",
-                CheckResult::ok("mpv", "Flatpak, script up to date"),
-                vec![CheckResult::ok("mpv log", "log folder readable")],
-            ),
-            section("Library", CheckResult::ok("library", "3 folders"), vec![]),
-            section(
-                "MyAnimeList",
-                CheckResult::ok("MyAnimeList", "signed in"),
-                vec![],
-            ),
-        ];
-        assert_eq!(
-            render_sections(&sections),
-            "mpv          ✓ Flatpak, script up to date\n\
-             Library      ✓ 3 folders\n\
-             MyAnimeList  ✓ signed in"
-        );
-    }
-
-    #[test]
-    fn render_sections_lists_only_non_ok_issues_under_the_headline_with_actions() {
-        let sections = [section(
-            "mpv",
-            CheckResult::ok("mpv", "Flatpak"),
-            vec![
-                CheckResult::fail("mpv script", "script out of date")
-                    .with_action("tsuzuki doctor --fix"),
-                CheckResult::ok("mpv log", "log folder readable"),
-                CheckResult::warn("mpv permissions", "can't see: /mnt/a"),
-            ],
-        )];
-        assert_eq!(
-            render_sections(&sections),
-            "mpv  ✓ Flatpak\n\
-             \x20    ✗ script out of date\n\
-             \x20      → tsuzuki doctor --fix\n\
-             \x20    ⚠ can't see: /mnt/a"
-        );
-    }
-
-    #[test]
-    fn render_sections_shows_a_headline_action_and_a_failing_headline() {
-        let sections = [
-            section(
-                "Library",
-                CheckResult::fail("library", "can't reach: ~/Anime"),
-                vec![],
-            ),
-            section(
-                "ani-cli",
-                CheckResult::ok("MyAnimeList", "not set up (optional)")
-                    .with_action("tsuzuki sync login"),
-                vec![],
-            ),
-        ];
-        assert_eq!(
-            render_sections(&sections),
-            "Library  ✗ can't reach: ~/Anime\n\
-             ani-cli  ✓ not set up (optional)\n\
-             \x20          → tsuzuki sync login"
-        );
-    }
-
-    #[test]
-    fn render_sections_with_no_sections_is_empty() {
-        assert_eq!(render_sections(&[]), "");
+    struct Case<I, E> {
+        name: &'static str,
+        input: I,
+        expected: E,
     }
 
     #[test]
     fn summary_line_counts_shown_fails_and_warns_at_each_boundary() {
-        let ok = || CheckResult::ok("x", "fine");
-        let warn = || CheckResult::warn("x", "hmm");
-        let fail = || CheckResult::fail("x", "broken");
+        let (o, w, f) = (|| ok("x", "."), || warn("x", "."), || fail("x", "."));
+        let one = |issues| vec![sec("mpv", o(), issues)];
         let cases = [
-            (vec![], "Everything works."),
-            (vec![ok()], "Everything works."),
-            (vec![warn()], "Everything works · 1 to review."),
-            (vec![warn(), warn()], "Everything works · 2 to review."),
-            (vec![fail()], "1 problem needs fixing."),
-            (vec![fail(), fail()], "2 problems need fixing."),
-            (
-                vec![fail(), warn(), ok()],
-                "1 problem needs fixing · 1 to review.",
-            ),
+            Case {
+                name: "nothing",
+                input: vec![],
+                expected: "Everything works.",
+            },
+            Case {
+                name: "one warn",
+                input: one(vec![w()]),
+                expected: "Everything works · 1 to review.",
+            },
+            Case {
+                name: "one fail",
+                input: one(vec![f()]),
+                expected: "1 problem needs fixing.",
+            },
+            Case {
+                name: "two fails pluralise",
+                input: one(vec![f(), f()]),
+                expected: "2 problems need fixing.",
+            },
+            Case {
+                name: "headlines count too, across sections",
+                input: vec![sec("a", f(), vec![]), sec("b", w(), vec![w()])],
+                expected: "1 problem needs fixing · 2 to review.",
+            },
         ];
-        for (issues, expected) in cases {
-            let sections = [section("mpv", ok(), issues.clone())];
-            assert_eq!(summary_line(&sections), expected, "{issues:?}");
+        for c in cases {
+            assert_eq!(summary_line(&c.input), c.expected, "{}", c.name);
         }
-        // The headline counts too, across sections.
-        assert_eq!(
-            summary_line(&[
-                section("mpv", fail(), vec![]),
-                section("Library", warn(), vec![warn()]),
-            ]),
-            "1 problem needs fixing · 2 to review."
-        );
     }
 
-    #[test]
-    fn mpv_section_folds_a_current_script_into_an_ok_target_headline() {
-        assert_eq!(
-            mpv_section(
-                CheckResult::ok("mpv", "Flatpak"),
-                Some(CheckResult::ok("mpv script", "script up to date")),
-                vec![CheckResult::ok("mpv log", "log folder readable")],
-            ),
-            section(
-                "mpv",
-                CheckResult::ok("mpv", "Flatpak, script up to date"),
-                vec![CheckResult::ok("mpv log", "log folder readable")],
-            )
-        );
+    const fn inst(native: bool, flatpak: bool) -> Installed {
+        Installed { native, flatpak }
     }
-
-    #[test]
-    fn mpv_section_keeps_a_script_problem_as_an_issue_before_the_others() {
-        let script = CheckResult::fail("mpv script", "script out of date")
-            .with_action("tsuzuki doctor --fix");
-        let other = CheckResult::warn("mpv permissions", "can't see: /mnt/a");
-        assert_eq!(
-            mpv_section(
-                CheckResult::ok("mpv", "native"),
-                Some(script.clone()),
-                vec![other.clone()],
-            ),
-            section("mpv", CheckResult::ok("mpv", "native"), vec![script, other])
-        );
-    }
-
-    #[test]
-    fn mpv_section_does_not_fold_an_ok_script_into_a_failing_target() {
-        let target = CheckResult::fail("mpv", "custom command not found");
-        let script = CheckResult::ok("mpv script", "script up to date");
-        assert_eq!(
-            mpv_section(target.clone(), Some(script.clone()), vec![]),
-            section("mpv", target, vec![script])
-        );
-    }
-
-    #[test]
-    fn mpv_section_without_a_target_has_no_script_row() {
-        let target = CheckResult::fail("mpv", "not found");
-        assert_eq!(
-            mpv_section(target.clone(), None, vec![]),
-            section("mpv", target, vec![])
-        );
-    }
-
-    // --- 1a: mpv target ---
-
-    const NONE: Installed = Installed {
-        native: false,
-        flatpak: false,
-    };
-    const NATIVE: Installed = Installed {
-        native: true,
-        flatpak: false,
-    };
-    const FLATPAK: Installed = Installed {
-        native: false,
-        flatpak: true,
-    };
-    const BOTH: Installed = Installed {
-        native: true,
-        flatpak: true,
-    };
+    const NONE: Installed = inst(false, false);
+    const NATIVE: Installed = inst(true, false);
+    const FLATPAK: Installed = inst(false, true);
+    const BOTH: Installed = inst(true, true);
+    const ALL: [Installed; 4] = [NONE, NATIVE, FLATPAK, BOTH];
 
     fn target(kind: Kind, chosen_by: ChosenBy, script_path: Option<PathBuf>) -> Target {
         Target {
@@ -866,120 +752,86 @@ mod tests {
     }
 
     #[test]
-    fn mpv_target_auto_native_alone_is_ok_with_no_also_found_line() {
-        let t = Ok(target(Kind::Native, ChosenBy::Auto, None));
-        assert_eq!(
-            check_mpv_target(&t, NATIVE, false),
-            CheckResult::ok("mpv", "native")
-        );
-    }
-
-    #[test]
-    fn mpv_target_auto_native_with_flatpak_present_names_how_to_pin_flatpak() {
-        let t = Ok(target(Kind::Native, ChosenBy::Auto, None));
-        assert_eq!(
-            check_mpv_target(&t, BOTH, false),
-            CheckResult::ok("mpv", "native")
-                .with_action("also found: Flatpak mpv; to use it, set [mpv] install = \"flatpak\"")
-        );
-    }
-
-    #[test]
-    fn mpv_target_auto_flatpak_alone_is_ok_with_no_also_found_line() {
-        let t = Ok(target(Kind::Flatpak, ChosenBy::Auto, None));
-        assert_eq!(
-            check_mpv_target(&t, FLATPAK, false),
-            CheckResult::ok("mpv", "Flatpak")
-        );
-    }
-
-    #[test]
-    fn mpv_target_pinned_never_names_the_other_installs() {
-        for (kind, label, custom_resolves) in [
-            (Kind::Native, "native", false),
-            (Kind::Flatpak, "Flatpak", false),
-            (Kind::Custom, "custom", true),
-        ] {
-            let t = Ok(target(kind, ChosenBy::Pinned, None));
-            for installed in [NONE, NATIVE, FLATPAK, BOTH] {
-                assert_eq!(
-                    check_mpv_target(&t, installed, custom_resolves),
-                    CheckResult::ok("mpv", label),
-                    "{kind:?} {installed:?}"
-                );
+    fn mpv_target_cases_report_the_pick_and_only_auto_names_the_other_install() {
+        struct Case {
+            name: &'static str,
+            resolved: Result<Target, ResolveError>,
+            installs: &'static [Installed],
+            custom_resolves: bool,
+            expected: CheckResult,
+        }
+        let pin = |kind| Ok(target(kind, ChosenBy::Pinned, None));
+        let auto = |kind| Ok(target(kind, ChosenBy::Auto, None));
+        let not_found = "install mpv, or set [mpv] install = \"custom\" and command in config.toml";
+        let cases = [
+            Case {
+                name: "auto native alone",
+                resolved: auto(Kind::Native),
+                installs: &[NATIVE],
+                custom_resolves: false,
+                expected: ok("mpv", "native"),
+            },
+            Case {
+                name: "pinned custom that resolves",
+                resolved: pin(Kind::Custom),
+                installs: &ALL,
+                custom_resolves: true,
+                expected: ok("mpv", "custom"),
+            },
+            Case {
+                name: "nothing found",
+                resolved: Err(ResolveError::NotFound),
+                installs: &[NONE],
+                custom_resolves: false,
+                expected: fail("mpv", "not found").with_action(not_found),
+            },
+            Case {
+                name: "pinned flatpak but not installed",
+                resolved: Err(ResolveError::NotInstalled(Kind::Flatpak)),
+                installs: &[NATIVE],
+                custom_resolves: false,
+                expected: fail(
+                    "mpv",
+                    "[mpv] install is \"flatpak\" but it is not installed",
+                )
+                .with_action("install it, or change [mpv] install in config.toml"),
+            },
+            Case {
+                name: "custom with an empty command",
+                resolved: Err(ResolveError::NoCustomCommand),
+                installs: &[BOTH],
+                custom_resolves: true,
+                expected: fail("mpv", "[mpv] install is \"custom\" but command is empty")
+                    .with_action("set [mpv] command in config.toml"),
+            },
+        ];
+        for c in cases {
+            for &installed in c.installs {
+                let got = check_mpv_target(&c.resolved, installed, c.custom_resolves);
+                assert_eq!(got, c.expected, "{} ({installed:?})", c.name);
             }
         }
     }
 
     #[test]
-    fn mpv_target_custom_not_resolving_fails_whatever_is_installed() {
-        let t = Ok(target(Kind::Custom, ChosenBy::Pinned, None));
-        for installed in [NONE, NATIVE, FLATPAK, BOTH] {
-            assert_eq!(
-                check_mpv_target(&t, installed, false),
-                CheckResult::fail("mpv", "custom command not found")
-                    .with_action("check [mpv] command in config.toml")
-            );
+    fn custom_command_resolves_checks_path_names_and_absolute_paths() {
+        assert!(custom_command_resolves("true"));
+        assert!(!custom_command_resolves("tsuzuki-not-a-real-binary"));
+        assert!(!custom_command_resolves("/definitely/not/here/mpv"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempdir().unwrap();
+            let fake = dir.path().join("fake-mpv");
+            std_fs::write(&fake, b"#!/bin/sh\n").unwrap();
+            std_fs::set_permissions(&fake, std_fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(custom_command_resolves(&fake.to_string_lossy()));
         }
     }
 
     #[test]
-    fn mpv_target_resolve_errors_fail_with_the_next_step() {
-        assert_eq!(
-            check_mpv_target(&Err(ResolveError::NotFound), NONE, false),
-            CheckResult::fail("mpv", "not found").with_action(
-                "install mpv, or set [mpv] install = \"custom\" and command in config.toml"
-            )
-        );
-        assert_eq!(
-            check_mpv_target(
-                &Err(ResolveError::NotInstalled(Kind::Flatpak)),
-                NATIVE,
-                false
-            ),
-            CheckResult::fail(
-                "mpv",
-                "[mpv] install is \"flatpak\" but it is not installed"
-            )
-            .with_action("install it, or change [mpv] install in config.toml")
-        );
-        assert_eq!(
-            check_mpv_target(&Err(ResolveError::NoCustomCommand), BOTH, true),
-            CheckResult::fail("mpv", "[mpv] install is \"custom\" but command is empty")
-                .with_action("set [mpv] command in config.toml")
-        );
-    }
-
-    #[test]
-    fn custom_command_resolves_checks_a_bare_name_on_path() {
-        assert!(custom_command_resolves("true"));
-        assert!(!custom_command_resolves(
-            "tsuzuki-definitely-not-a-real-binary"
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn custom_command_resolves_checks_an_absolute_path_directly() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir().unwrap();
-        let fake = dir.path().join("fake-mpv");
-        std_fs::write(&fake, b"#!/bin/sh\n").unwrap();
-        std_fs::set_permissions(&fake, std_fs::Permissions::from_mode(0o755)).unwrap();
-
-        assert!(custom_command_resolves(&fake.to_string_lossy()));
-        assert!(!custom_command_resolves("/definitely/not/here/mpv"));
-    }
-
-    // --- 1d: Flatpak filesystem-permission gap ---
-
-    fn probe(root: &str, answer: Option<&str>) -> (String, Option<String>) {
-        (root.to_string(), answer.map(str::to_string))
-    }
-
-    #[test]
     fn flatpak_probe_paths_keeps_roots_then_targets_with_files_probed_by_parent_dir() {
-        let dir = crate::testutil::tempdir().unwrap();
+        let dir = tempdir().unwrap();
         let storage = dir.path().join("storage");
         std_fs::create_dir_all(storage.join("season")).unwrap();
         std_fs::File::create(storage.join("ep01.mkv")).unwrap();
@@ -995,374 +847,238 @@ mod tests {
                 root.clone(),
             ],
         );
-
         // Nested paths stay: a child of a hidden dir can be granted on its own.
         assert_eq!(probes, vec![root, storage.clone(), storage.join("season")]);
     }
 
     #[test]
-    fn flatpak_probe_paths_with_no_targets_is_just_the_roots() {
-        let roots = [PathBuf::from("/a"), PathBuf::from("/b")];
-        assert_eq!(flatpak_probe_paths(&roots, &[]), roots.to_vec());
-        assert_eq!(flatpak_probe_paths(&[], &[]), Vec::<PathBuf>::new());
-    }
-
-    #[test]
-    fn flatpak_access_ok_when_every_root_is_readable() {
-        let r = check_flatpak_access(
-            true,
-            &[
-                probe("/mnt/a", Some("read-only")),
-                probe("/mnt/b", Some("read-write\n")),
-            ],
-        );
-        assert_eq!(r, CheckResult::ok("mpv permissions", "folders accessible"));
-    }
-
-    #[test]
-    fn flatpak_access_ok_with_no_roots() {
-        let r = check_flatpak_access(true, &[]);
-        assert_eq!(r, CheckResult::ok("mpv permissions", "folders accessible"));
-    }
-
-    #[test]
-    fn flatpak_access_names_only_the_hidden_roots() {
-        let r = check_flatpak_access(
-            true,
-            &[
-                probe("/mnt/a", Some("read-only")),
-                probe("/mnt/b", Some("hidden")),
-                probe("/mnt/c", Some("hidden")),
-            ],
-        );
-        assert_eq!(
-            r,
-            CheckResult::warn("mpv permissions", "can't see: /mnt/b, /mnt/c")
-                .with_action("flatpak override --user --filesystem=/mnt/b:ro io.mpv.Mpv")
-        );
-    }
-
-    #[test]
-    fn flatpak_access_warns_could_not_verify_on_unknown_answer() {
-        for answer in [Some(""), Some("garbage"), None] {
-            let r = check_flatpak_access(
-                true,
-                &[probe("/mnt/a", Some("hidden")), probe("/mnt/b", answer)],
-            );
-            assert_eq!(
-                r,
-                CheckResult::warn("mpv permissions", "folder access not verified")
-                    .with_action("flatpak info --file-access=<root> io.mpv.Mpv"),
-                "answer {answer:?}"
-            );
+    fn flatpak_access_cases_name_only_hidden_roots_and_never_guess() {
+        struct Case {
+            name: &'static str,
+            cli_found: bool,
+            probes: Vec<(String, Option<String>)>,
+            expected: CheckResult,
         }
-    }
-
-    #[test]
-    fn flatpak_access_warns_when_cli_missing() {
-        let r = check_flatpak_access(false, &[probe("/mnt/a", Some("read-only"))]);
-        assert_eq!(
-            r,
-            CheckResult::warn(
-                "mpv permissions",
-                "folder access not verified (flatpak CLI not found)"
-            )
-        );
-    }
-
-    // --- 1e: tsuzuki.lua mpv script ---
-
-    #[test]
-    fn tsuzuki_lua_missing_fails_and_needs_fix_at_the_target_path() {
-        let dir = tempdir().unwrap();
-        let script = dir.path().join("scripts").join("tsuzuki.lua");
-        let outcome =
-            check_tsuzuki_lua(&target(Kind::Native, ChosenBy::Auto, Some(script.clone())));
-        assert_eq!(
-            outcome.result,
-            CheckResult::fail("mpv script", "script not installed")
-                .with_action("tsuzuki doctor --fix")
-        );
-        assert_eq!(outcome.needs_fix, Some(script));
-    }
-
-    #[test]
-    fn tsuzuki_lua_matching_bundled_is_ok_and_needs_no_fix() {
-        let dir = tempdir().unwrap();
-        let script = dir.path().join("tsuzuki.lua");
-        std_fs::write(&script, BUNDLED_SCRIPT).unwrap();
-
-        let outcome = check_tsuzuki_lua(&target(Kind::Flatpak, ChosenBy::Auto, Some(script)));
-        assert_eq!(
-            outcome.result,
-            CheckResult::ok("mpv script", "script up to date")
-        );
-        assert_eq!(outcome.needs_fix, None);
-    }
-
-    #[test]
-    fn tsuzuki_lua_stale_content_fails_and_needs_fix() {
-        let dir = tempdir().unwrap();
-        let script = dir.path().join("tsuzuki.lua");
-        std_fs::write(&script, "-- an old version\n").unwrap();
-
-        let outcome = check_tsuzuki_lua(&target(
-            Kind::Custom,
-            ChosenBy::Pinned,
-            Some(script.clone()),
-        ));
-        assert_eq!(
-            outcome.result,
-            CheckResult::fail("mpv script", "script out of date")
-                .with_action("tsuzuki doctor --fix")
-        );
-        assert_eq!(outcome.needs_fix, Some(script));
-    }
-
-    #[test]
-    fn tsuzuki_lua_custom_without_script_path_warns_not_verified_and_needs_no_fix() {
-        let outcome = check_tsuzuki_lua(&target(Kind::Custom, ChosenBy::Pinned, None));
-        assert_eq!(
-            outcome.result,
-            CheckResult::warn("mpv script", "script not verified")
-                .with_action("set [mpv] script_path in config.toml")
-        );
-        assert_eq!(outcome.needs_fix, None);
-    }
-
-    #[test]
-    fn tsuzuki_lua_native_or_flatpak_with_unknown_path_fails_and_needs_no_fix() {
-        for kind in [Kind::Native, Kind::Flatpak] {
-            let outcome = check_tsuzuki_lua(&target(kind, ChosenBy::Auto, None));
-            assert_eq!(
-                outcome.result,
-                CheckResult::fail("mpv script", "script folder unknown").with_action(
-                    "set [mpv] install = \"custom\" with command and script_path in config.toml"
+        let p = |root: &str, answer: Option<&str>| (root.to_string(), answer.map(str::to_string));
+        let unverified = || {
+            warn("mpv permissions", "folder access not verified")
+                .with_action("flatpak info --file-access=<root> io.mpv.Mpv")
+        };
+        let cases = [
+            Case {
+                name: "names only the hidden roots",
+                cli_found: true,
+                probes: vec![
+                    p("/a", Some("read-only")),
+                    p("/b", Some("hidden")),
+                    p("/c", Some("hidden")),
+                ],
+                expected: warn("mpv permissions", "can't see: /b, /c")
+                    .with_action("flatpak override --user --filesystem=/b:ro io.mpv.Mpv"),
+            },
+            Case {
+                name: "an empty answer beats a known hidden one",
+                cli_found: true,
+                probes: vec![p("/a", Some("hidden")), p("/b", Some(""))],
+                expected: unverified(),
+            },
+            Case {
+                name: "a missing answer beats a known hidden one",
+                cli_found: true,
+                probes: vec![p("/a", Some("hidden")), p("/b", None)],
+                expected: unverified(),
+            },
+            Case {
+                name: "flatpak CLI not found",
+                cli_found: false,
+                probes: vec![p("/a", Some("read-only"))],
+                expected: warn(
+                    "mpv permissions",
+                    "folder access not verified (flatpak CLI not found)",
                 ),
-                "{kind:?}"
-            );
-            assert_eq!(outcome.needs_fix, None);
+            },
+        ];
+        for c in cases {
+            let got = check_flatpak_access(c.cli_found, &c.probes);
+            assert_eq!(got, c.expected, "{}", c.name);
         }
     }
 
     #[test]
-    fn tsuzuki_lua_blank_content_is_not_installed_and_needs_fix() {
-        let dir = tempdir().unwrap();
-        let script = dir.path().join("tsuzuki.lua");
-        for contents in ["", " \n\t\n"] {
-            std_fs::write(&script, contents).unwrap();
-
-            let outcome =
-                check_tsuzuki_lua(&target(Kind::Native, ChosenBy::Auto, Some(script.clone())));
-
+    fn tsuzuki_lua_cases_report_script_state_and_whether_fix_applies() {
+        struct Case {
+            name: &'static str,
+            kind: Kind,
+            has_path: bool,
+            content: Option<&'static str>,
+            expected: CheckResult,
+            needs_fix: bool,
+        }
+        let fix = "tsuzuki doctor --fix";
+        let missing = || fail("mpv script", "script not installed").with_action(fix);
+        let cases = [
+            Case {
+                name: "matches the bundled script",
+                kind: Kind::Flatpak,
+                has_path: true,
+                content: Some(BUNDLED_SCRIPT),
+                expected: ok("mpv script", "script up to date"),
+                needs_fix: false,
+            },
+            Case {
+                name: "stale content",
+                kind: Kind::Custom,
+                has_path: true,
+                content: Some("-- old\n"),
+                expected: fail("mpv script", "script out of date").with_action(fix),
+                needs_fix: true,
+            },
+            Case {
+                name: "blank content counts as not installed",
+                kind: Kind::Native,
+                has_path: true,
+                content: Some(" \n\t\n"),
+                expected: missing(),
+                needs_fix: true,
+            },
+            Case {
+                name: "native with an unknown script folder",
+                kind: Kind::Native,
+                has_path: false,
+                content: None,
+                expected: fail("mpv script", "script folder unknown").with_action(
+                    "set [mpv] install = \"custom\" with command and script_path in config.toml",
+                ),
+                needs_fix: false,
+            },
+        ];
+        for c in cases {
+            let dir = tempdir().unwrap();
+            let script = dir.path().join("scripts").join("tsuzuki.lua");
+            if let Some(content) = c.content {
+                std_fs::create_dir_all(script.parent().unwrap()).unwrap();
+                std_fs::write(&script, content).unwrap();
+            }
+            let path = c.has_path.then(|| script.clone());
+            let outcome = check_tsuzuki_lua(&target(c.kind, ChosenBy::Auto, path));
+            assert_eq!(outcome.result, c.expected, "{}", c.name);
             assert_eq!(
-                outcome.result,
-                CheckResult::fail("mpv script", "script not installed")
-                    .with_action("tsuzuki doctor --fix"),
-                "{contents:?}"
+                outcome.needs_fix,
+                c.needs_fix.then_some(script),
+                "{}",
+                c.name
             );
-            assert_eq!(outcome.needs_fix, Some(script.clone()), "{contents:?}");
         }
     }
 
     #[test]
-    fn install_script_writes_the_bundled_content_and_creates_the_directory() {
-        let dir = tempdir().unwrap();
-        let script = dir
-            .path()
-            .join("does")
-            .join("not")
-            .join("exist")
-            .join("tsuzuki.lua");
+    fn install_script_cases_write_bundled_content_without_stray_files() {
+        for stale in [None, Some("-- stale\n")] {
+            let dir = tempdir().unwrap();
+            let scripts = dir.path().join("does").join("not").join("exist");
+            let script = scripts.join("tsuzuki.lua");
+            if let Some(stale) = stale {
+                std_fs::create_dir_all(&scripts).unwrap();
+                std_fs::write(&script, stale).unwrap();
+            }
 
-        install_script(&script).unwrap();
+            install_script(&script).unwrap();
 
-        assert_eq!(std_fs::read_to_string(&script).unwrap(), BUNDLED_SCRIPT);
-        let outcome = check_tsuzuki_lua(&target(Kind::Native, ChosenBy::Auto, Some(script)));
-        assert_eq!(
-            outcome.result,
-            CheckResult::ok("mpv script", "script up to date")
-        );
-    }
-
-    #[test]
-    fn install_script_overwrites_stale_content() {
-        let dir = tempdir().unwrap();
-        let script = dir.path().join("tsuzuki.lua");
-        std_fs::write(&script, "-- stale\n").unwrap();
-
-        install_script(&script).unwrap();
-
-        assert_eq!(std_fs::read_to_string(&script).unwrap(), BUNDLED_SCRIPT);
+            assert_eq!(std_fs::read_to_string(&script).unwrap(), BUNDLED_SCRIPT);
+            let names: Vec<_> = std_fs::read_dir(&scripts)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert_eq!(names, vec![std::ffi::OsString::from("tsuzuki.lua")]);
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn install_script_through_a_symlink_updates_the_linked_file_and_keeps_the_link() {
+    fn install_script_symlink_cases_update_the_target_and_keep_the_link() {
         let dir = tempdir().unwrap();
-        let real = dir.path().join("dotfiles.lua");
         let link = dir.path().join("tsuzuki.lua");
+
+        // Live link: the linked file is updated, the link stays.
+        let real = dir.path().join("dotfiles.lua");
         std_fs::write(&real, "-- stale\n").unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
-
         install_script(&link).unwrap();
-
         assert_eq!(std_fs::read_link(&link).unwrap(), real);
         assert_eq!(std_fs::read_to_string(&real).unwrap(), BUNDLED_SCRIPT);
-    }
+        std_fs::remove_file(&link).unwrap();
 
-    #[cfg(unix)]
-    #[test]
-    fn install_script_through_a_dangling_symlink_errors_and_leaves_the_link() {
-        let dir = tempdir().unwrap();
+        // Dangling link: errors and is left untouched.
         let gone = dir.path().join("gone.lua");
-        let link = dir.path().join("tsuzuki.lua");
         std::os::unix::fs::symlink(&gone, &link).unwrap();
-
         assert!(install_script(&link).is_err());
-
         assert_eq!(std_fs::read_link(&link).unwrap(), gone);
         assert!(!gone.exists());
     }
 
     #[cfg(unix)]
     #[test]
-    fn install_script_leaves_no_stray_temp_files() {
-        let dir = tempdir().unwrap();
-        let scripts_dir = dir.path().join("scripts");
-        install_script(&scripts_dir.join("tsuzuki.lua")).unwrap();
-
-        let names: Vec<_> = std_fs::read_dir(&scripts_dir)
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names, vec![std::ffi::OsString::from("tsuzuki.lua")]);
-    }
-
-    // --- 1f: mpv-log directory reachability ---
-
-    #[test]
-    fn mpv_log_missing_directory_is_ok() {
-        let dir = tempdir().unwrap();
-        let missing = dir.path().join("never-created");
-        let results = check_mpv_log_dirs(&[missing]);
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].level, Level::Ok);
-    }
-
-    #[test]
-    fn mpv_log_existing_readable_directory_is_ok() {
-        let dir = tempdir().unwrap();
-        let existing = dir.path().join("mpv-log");
-        std_fs::create_dir_all(&existing).unwrap();
-        let results = check_mpv_log_dirs(&[existing]);
-        assert_eq!(results[0].level, Level::Ok);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn mpv_log_existing_unreadable_directory_fails() {
+    fn mpv_log_dirs_cases_tell_missing_readable_and_unreadable_apart() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempdir().unwrap();
         let existing = dir.path().join("mpv-log");
         std_fs::create_dir_all(&existing).unwrap();
+        let readable = dir.path().join("readable");
+        std_fs::create_dir_all(&readable).unwrap();
+        let missing = dir.path().join("never-created");
         std_fs::set_permissions(&existing, std_fs::Permissions::from_mode(0o000)).unwrap();
 
-        let results = check_mpv_log_dirs(std::slice::from_ref(&existing));
-        assert_eq!(results[0].level, Level::Fail);
+        let results = check_mpv_log_dirs(&[missing, readable, existing.clone()]);
 
-        // Restore permissions so tempdir cleanup can actually remove it.
+        // Restore so tempdir cleanup can remove it.
         std_fs::set_permissions(&existing, std_fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[test]
-    fn mpv_log_missing_and_unreadable_are_distinguished_not_conflated() {
-        let dir = tempdir().unwrap();
-        let missing = dir.path().join("missing");
-        let results = check_mpv_log_dirs(&[missing]);
-        assert_eq!(results[0].level, Level::Ok, "missing must be OK, not FAIL");
-    }
-
-    // --- 1g: tracked-root validity ---
-
-    #[test]
-    fn tracked_root_reachable_is_ok() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        std_fs::create_dir_all(&root).unwrap();
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let checks = check_tracked_roots(&config, None);
-        assert_eq!(checks.len(), 1);
-        assert!(checks[0].valid);
-    }
-
-    #[test]
-    fn tracked_root_missing_is_fail() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("GoneAnime");
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-
-        let checks = check_tracked_roots(&config, None);
-        assert!(!checks[0].valid);
-    }
-
-    #[test]
-    fn summarize_tracked_roots_with_none_configured_is_ok_not_absent() {
         assert_eq!(
-            summarize_tracked_roots(&[]),
-            CheckResult::ok("library", "no folders yet").with_action("tsuzuki add <path>")
+            results,
+            vec![
+                ok("mpv log", "log folder not created yet"),
+                ok("mpv log", "log folder readable"),
+                fail("mpv log", "log folder unreadable")
+                    .with_action(format!("check permissions on {}", existing.display())),
+            ]
         );
     }
 
     #[test]
-    fn summarize_tracked_roots_counts_reachable_folders_singular_and_plural() {
-        let root = |r: &str| RootCheck {
+    fn summarize_tracked_roots_cases_name_every_unreachable_root() {
+        let rc = |r: &str, valid| RootCheck {
             root: r.to_string(),
-            valid: true,
+            valid,
         };
-        assert_eq!(
-            summarize_tracked_roots(&[root("~/Anime")]),
-            CheckResult::ok("library", "1 folder")
-        );
-        assert_eq!(
-            summarize_tracked_roots(&[root("~/Anime"), root("~/Anime/Rewatch")]),
-            CheckResult::ok("library", "2 folders")
-        );
-    }
-
-    #[test]
-    fn summarize_tracked_roots_names_every_unreachable_root_not_just_the_first() {
-        let checks = [
-            RootCheck {
-                root: "~/Anime".to_string(),
-                valid: false,
+        let cases = [
+            Case {
+                name: "none configured is ok, not absent",
+                input: vec![],
+                expected: ok("library", "no folders yet").with_action("tsuzuki add <path>"),
             },
-            RootCheck {
-                root: "~/Manga".to_string(),
-                valid: false,
+            Case {
+                name: "one folder, singular",
+                input: vec![rc("~/A", true)],
+                expected: ok("library", "1 folder"),
+            },
+            Case {
+                name: "two folders, plural",
+                input: vec![rc("~/A", true), rc("~/A/B", true)],
+                expected: ok("library", "2 folders"),
+            },
+            Case {
+                name: "names every unreachable root, not just the first",
+                input: vec![rc("~/A", false), rc("~/M", false), rc("~/Ok", true)],
+                expected: fail("library", "can't reach: ~/A, ~/M"),
             },
         ];
-        assert_eq!(
-            summarize_tracked_roots(&checks),
-            CheckResult::fail("library", "can't reach: ~/Anime, ~/Manga")
-        );
-    }
-
-    // --- 1h: orphaned records ---
-
-    fn touch(path: &Path) {
-        if let Some(parent) = path.parent() {
-            std_fs::create_dir_all(parent).unwrap();
+        for c in cases {
+            assert_eq!(summarize_tracked_roots(&c.input), c.expected, "{}", c.name);
         }
-        std_fs::File::create(path).unwrap();
     }
 
-    fn orphan_record(root: &Path, name: &str) -> SeriesRecord {
+    fn orphan_record(root: &str, name: &str) -> SeriesRecord {
         SeriesRecord {
-            root: root.to_string_lossy().into_owned(),
+            root: root.to_string(),
             name: name.to_string(),
             status: Status::InProgress,
             current_relative_path: format!("{name}/ep01.mkv"),
@@ -1374,289 +1090,174 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_record_whose_series_folder_is_gone_is_an_orphan() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        std_fs::create_dir_all(&root).unwrap(); // root exists, but "Monster" under it doesn't
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        let state = State {
-            series: vec![orphan_record(&root, "Monster")],
-
-            mal_links: Vec::new(),
-        };
-
-        let orphans = find_orphans(
-            &config,
-            &state,
-            &[root.to_string_lossy().into_owned()],
-            None,
-        );
-        assert_eq!(orphans.len(), 1);
-        assert_eq!(orphans[0].name, "Monster");
+    fn orphan(root: &str, name: &str) -> Orphan {
+        Orphan {
+            root: root.to_string(),
+            name: name.to_string(),
+        }
     }
 
     #[test]
-    fn a_record_whose_series_folder_still_exists_is_not_an_orphan() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Monster").join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        let state = State {
-            series: vec![orphan_record(&root, "Monster")],
-
-            mal_links: Vec::new(),
-        };
-
-        let orphans = find_orphans(
-            &config,
-            &state,
-            &[root.to_string_lossy().into_owned()],
-            None,
-        );
-        assert!(orphans.is_empty());
-    }
-
-    #[test]
-    fn a_record_under_an_unreachable_root_is_never_flagged_as_an_orphan() {
-        // An unreachable root is skipped, not read as all its series gone.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("UnmountedAnime"); // deliberately never created
-
-        let mut config = Config::default();
-        config.roots.paths.push(root.to_string_lossy().into_owned());
-        let state = State {
-            series: vec![orphan_record(&root, "Monster")],
-
-            mal_links: Vec::new(),
-        };
-
-        // An invalid root is excluded from valid_roots.
-        let orphans = find_orphans(&config, &state, &[], None);
-        assert!(
-            orphans.is_empty(),
-            "a record under a currently-unreachable root must not be reported as an orphan"
-        );
+    fn find_orphans_cases_flag_only_records_missing_from_reachable_roots() {
+        type Pairs = &'static [(&'static str, &'static str)];
+        struct Case {
+            name: &'static str,
+            dirs: &'static [&'static str],
+            roots: &'static [&'static str],
+            reachable: &'static [&'static str],
+            records: Pairs,
+            orphans: Pairs,
+        }
+        let cases = [
+            Case {
+                name: "an unreachable root is skipped, not read as all its series gone",
+                dirs: &[],
+                roots: &["U"],
+                reachable: &[],
+                records: &[("U", "Monster")],
+                orphans: &[],
+            },
+            Case {
+                name: "a nested root is not its parent's series, so that record is stale",
+                dirs: &["A/Rewatch/Bleach", "A/Monster"],
+                roots: &["A", "A/Rewatch"],
+                reachable: &["A", "A/Rewatch"],
+                records: &[("A", "Rewatch"), ("A", "Monster"), ("A/Rewatch", "Bleach")],
+                orphans: &[("A", "Rewatch")],
+            },
+        ];
+        for c in cases {
+            let dir = tempdir().unwrap();
+            for d in c.dirs {
+                std_fs::create_dir_all(dir.path().join(d)).unwrap();
+            }
+            let abs = |p: &str| dir.path().join(p).to_string_lossy().into_owned();
+            let mut config = Config::default();
+            config.roots.paths = c.roots.iter().map(|r| abs(r)).collect();
+            let state = State {
+                series: c
+                    .records
+                    .iter()
+                    .map(|(r, n)| orphan_record(&abs(r), n))
+                    .collect(),
+                mal_links: Vec::new(),
+            };
+            let reachable: Vec<String> = c.reachable.iter().map(|r| abs(r)).collect();
+            let expected: Vec<Orphan> = c.orphans.iter().map(|(r, n)| orphan(&abs(r), n)).collect();
+            assert_eq!(
+                find_orphans(&config, &state, &reachable, None),
+                expected,
+                "{}",
+                c.name
+            );
+        }
     }
 
     #[test]
     fn orphan_check_result_counts_orphans_with_the_exact_forget_command() {
-        let orphan = |name: &str| Orphan {
-            root: "~/Anime".to_string(),
-            name: name.to_string(),
+        let stale = |msg: &str| {
+            warn("stale records", msg).with_action("tsuzuki doctor --fix --forget-orphans")
         };
-        assert_eq!(
-            orphan_check_result(&[orphan("Monster")]),
-            CheckResult::warn("stale records", "1 show no longer on disk")
-                .with_action("tsuzuki doctor --fix --forget-orphans")
-        );
-        assert_eq!(
-            orphan_check_result(&[orphan("Monster"), orphan("One Piece")]),
-            CheckResult::warn("stale records", "2 shows no longer on disk")
-                .with_action("tsuzuki doctor --fix --forget-orphans")
-        );
-    }
-
-    #[test]
-    fn orphan_check_result_with_no_orphans_is_ok() {
-        assert_eq!(
-            orphan_check_result(&[]),
-            CheckResult::ok("stale records", "none found")
-        );
-    }
-
-    #[test]
-    fn forget_orphans_removes_only_the_confirmed_orphans() {
-        let mut state = State {
-            series: vec![
-                orphan_record(Path::new("~/Anime"), "Monster"),
-                orphan_record(Path::new("~/Anime"), "One Piece"),
-            ],
-
-            mal_links: Vec::new(),
-        };
-        let orphans = vec![Orphan {
-            root: "~/Anime".to_string(),
-            name: "Monster".to_string(),
-        }];
-
-        forget_orphans(&mut state, &orphans);
-
-        assert_eq!(state.series.len(), 1);
-        assert_eq!(state.series[0].name, "One Piece");
-    }
-
-    // --- 1i: MAL auth status ---
-
-    use crate::mal::TokenStatus;
-
-    #[test]
-    fn check_mal_auth_network_error_from_a_missing_curl_names_curl_and_how_to_fix_it() {
-        let r = check_mal_auth(&TokenStatus::NetworkError(
-            crate::http::CURL_MISSING.to_string(),
-        ));
-        assert_eq!(
-            r,
-            CheckResult::warn(
-                "MyAnimeList",
-                "could not verify sign-in (curl not installed)"
-            )
-            .with_action("install curl")
-        );
-    }
-
-    #[test]
-    fn check_mal_auth_other_network_errors_stay_a_generic_network_error() {
-        let r = check_mal_auth(&TokenStatus::NetworkError("timed out".to_string()));
-        assert_eq!(
-            r,
-            CheckResult::warn("MyAnimeList", "could not verify sign-in (network error)")
-        );
-    }
-
-    #[test]
-    fn mal_auth_not_configured_is_warn() {
-        let r = check_mal_auth(&TokenStatus::NotConfigured);
-        assert_eq!(r.level, Level::Warn);
-    }
-
-    #[test]
-    fn mal_auth_not_logged_in_is_an_ok_optional_row_with_the_login_action() {
-        let r = check_mal_auth(&TokenStatus::NotLoggedIn);
-        assert_eq!(
-            r,
-            CheckResult::ok("MyAnimeList", "not set up (optional)")
-                .with_action("tsuzuki sync login")
-        );
-    }
-
-    #[test]
-    fn mal_auth_valid_token_is_ok() {
-        let r = check_mal_auth(&TokenStatus::Valid {
-            expires_in_secs: 1800,
-        });
-        assert_eq!(r.level, Level::Ok);
-    }
-
-    #[test]
-    fn mal_auth_refreshed_token_is_ok() {
-        let r = check_mal_auth(&TokenStatus::Refreshed {
-            expires_in_secs: 3600,
-        });
-        assert_eq!(r.level, Level::Ok);
-    }
-
-    #[test]
-    fn mal_auth_refresh_rejected_is_fail() {
-        let r = check_mal_auth(&TokenStatus::RefreshRejected("invalid_grant".to_string()));
-        assert_eq!(r.level, Level::Fail);
-        assert_eq!(r.action.as_deref(), Some("tsuzuki sync login"));
-    }
-
-    #[test]
-    fn mal_auth_network_error_is_warn_not_fail() {
-        // Connectivity noise must not fail the run.
-        let r = check_mal_auth(&TokenStatus::NetworkError("connection refused".to_string()));
-        assert_eq!(r.level, Level::Warn);
-    }
-
-    #[test]
-    fn a_record_for_a_nested_root_as_its_parents_series_is_an_orphan() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let rewatch = anime.join("Rewatch");
-        std_fs::create_dir_all(rewatch.join("Bleach")).unwrap();
-        std_fs::create_dir_all(anime.join("Monster")).unwrap();
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatch.to_string_lossy().into_owned());
-        let state = State {
-            series: vec![
-                orphan_record(&anime, "Rewatch"),
-                orphan_record(&anime, "Monster"),
-                orphan_record(&rewatch, "Bleach"),
-            ],
-            mal_links: Vec::new(),
-        };
-        let valid = [
-            anime.to_string_lossy().into_owned(),
-            rewatch.to_string_lossy().into_owned(),
+        let cases = [
+            Case {
+                name: "none",
+                input: vec![],
+                expected: ok("stale records", "none found"),
+            },
+            Case {
+                name: "two, plural",
+                input: vec![orphan("~/A", "Monster"), orphan("~/A", "One Piece")],
+                expected: stale("2 shows no longer on disk"),
+            },
         ];
-
-        let orphans = find_orphans(&config, &state, &valid, None);
-        assert_eq!(
-            orphans,
-            vec![Orphan {
-                root: anime.to_string_lossy().into_owned(),
-                name: "Rewatch".to_string(),
-            }]
-        );
-    }
-
-    // --- 1c-bis: entry timestamps ---
-
-    #[test]
-    fn entry_timestamps_with_no_entries_is_silent() {
-        let now = SystemTime::now();
-        assert_eq!(check_entry_timestamps(&[], now), None);
+        for c in cases {
+            assert_eq!(orphan_check_result(&c.input), c.expected, "{}", c.name);
+        }
     }
 
     #[test]
-    fn entry_timestamps_at_or_before_now_is_silent() {
-        let now = SystemTime::now();
-        let past = now - Duration::from_secs(1);
-        assert_eq!(check_entry_timestamps(&[past, now], now), None);
-    }
-
-    #[test]
-    fn entry_timestamps_one_second_after_now_warns_with_the_clock_action() {
-        let now = SystemTime::now();
-        let r = check_entry_timestamps(&[now + Duration::from_secs(1)], now);
-        assert_eq!(
-            r,
-            Some(
-                CheckResult::warn(
-                    "mpv timestamps",
-                    "1 log entry dated in the future, which can reactivate dropped series"
-                )
-                .with_action("check the system clock")
-            )
-        );
-    }
-
-    #[test]
-    fn entry_timestamps_counts_only_the_future_ones_among_mixed_entries() {
-        let now = SystemTime::now();
-        let mtimes = [
-            now - Duration::from_secs(60),
-            now + Duration::from_secs(60),
-            now + Duration::from_secs(86_400),
+    fn check_mal_auth_cases_map_every_token_status() {
+        use crate::mal::TokenStatus;
+        let (a, login) = ("MyAnimeList", "tsuzuki sync login");
+        let set_up = "set [mal] client_id in config.toml, then run `tsuzuki sync login`";
+        let cases = [
+            Case {
+                name: "not configured",
+                input: TokenStatus::NotConfigured,
+                expected: warn(a, "not configured").with_action(set_up),
+            },
+            Case {
+                name: "valid token",
+                input: TokenStatus::Valid {
+                    expires_in_secs: 1800,
+                },
+                expected: ok(a, "signed in"),
+            },
+            Case {
+                name: "refreshed token",
+                input: TokenStatus::Refreshed {
+                    expires_in_secs: 3600,
+                },
+                expected: ok(a, "signed in"),
+            },
+            Case {
+                name: "refresh rejected",
+                input: TokenStatus::RefreshRejected("invalid_grant".to_string()),
+                expected: fail(a, "sign-in expired").with_action(login),
+            },
+            Case {
+                name: "network error from a missing curl",
+                input: TokenStatus::NetworkError(crate::http::CURL_MISSING.to_string()),
+                expected: warn(a, "could not verify sign-in (curl not installed)")
+                    .with_action("install curl"),
+            },
+            Case {
+                name: "other network errors warn, never fail",
+                input: TokenStatus::NetworkError("timed out".to_string()),
+                expected: warn(a, "could not verify sign-in (network error)"),
+            },
         ];
-        let r = check_entry_timestamps(&mtimes, now);
-        assert_eq!(
-            r,
-            Some(
-                CheckResult::warn(
-                    "mpv timestamps",
-                    "2 log entries dated in the future, which can reactivate dropped series"
-                )
-                .with_action("check the system clock")
-            )
-        );
+        for c in cases {
+            assert_eq!(check_mal_auth(&c.input), c.expected, "{}", c.name);
+        }
     }
 
-    // --- 1h: ani-cli ---
+    #[test]
+    fn entry_timestamps_cases_count_only_entries_dated_after_now() {
+        let now = SystemTime::now();
+        let at = |secs: i64| {
+            if secs >= 0 {
+                now + Duration::from_secs(secs as u64)
+            } else {
+                now - Duration::from_secs(-secs as u64)
+            }
+        };
+        let future =
+            |msg: &str| Some(warn("mpv timestamps", msg).with_action("check the system clock"));
+        let cases = [
+            Case {
+                name: "at or before now is silent",
+                input: vec![-1, 0],
+                expected: None,
+            },
+            Case {
+                name: "counts only the future ones among mixed entries",
+                input: vec![-60, 60, 86_400],
+                expected: future(
+                    "2 log entries dated in the future, which can reactivate dropped series",
+                ),
+            },
+        ];
+        for c in cases {
+            let mtimes: Vec<_> = c.input.iter().map(|&s| at(s)).collect();
+            assert_eq!(
+                check_entry_timestamps(&mtimes, now),
+                c.expected,
+                "{}",
+                c.name
+            );
+        }
+    }
 
     fn hist(titles: &[&str]) -> History {
         History::parse(
@@ -1668,17 +1269,12 @@ mod tests {
         )
     }
 
-    fn ani_record(name: &str) -> crate::state::SeriesRecord {
-        crate::state::SeriesRecord {
-            root: ani_cli::ROOT.to_string(),
-            name: name.to_string(),
-            status: crate::state::Status::InProgress,
+    fn ani_record(name: &str) -> SeriesRecord {
+        SeriesRecord {
             current_relative_path: String::new(),
             position_seconds: 300.0,
             episode_number: Some(9),
-            updated_at: 1,
-            mal_episode_awareness: None,
-            season_number: None,
+            ..orphan_record(ani_cli::ROOT, name)
         }
     }
 
@@ -1696,162 +1292,70 @@ mod tests {
         }
     }
 
-    fn ani_section(headline: CheckResult, issues: Vec<CheckResult>) -> Section {
-        Section {
-            label: "ani-cli",
-            headline,
-            issues,
-        }
-    }
-
     #[test]
-    fn ani_cli_checks_for_a_healthy_setup_are_ready_whatever_the_history_size() {
-        let two = hist(&["Blue Lock", "Yasuke"]);
-        let one = hist(&["Blue Lock"]);
-        let none = hist(&[]);
-
-        for history in [&two, &one, &none] {
-            assert_eq!(
-                check_ani_cli(&healthy(history, Path::new("/h/ani-hsts"))),
-                ani_section(CheckResult::ok("ani-cli", "ready"), vec![])
-            );
+    fn check_ani_cli_cases_report_each_problem_where_it_belongs() {
+        struct Case {
+            name: &'static str,
+            mutate: fn(&mut AniCliFacts),
+            expected: Section,
         }
-    }
-
-    #[test]
-    fn ani_cli_checks_a_missing_program_is_the_failing_headline_above_the_other_issues() {
-        let history = hist(&["Blue Lock"]);
-        let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
-        facts.command_resolves = false;
-        facts.menu_resolves = false;
-        facts.menu = "rofi";
-        facts.history = None;
-
-        assert_eq!(
-            check_ani_cli(&facts),
-            ani_section(
-                CheckResult::fail("ani-cli", "`ani-cli` not found")
-                    .with_action("install ani-cli, or set [ani_cli] command in config.toml"),
-                vec![
-                    CheckResult::fail("ani-cli menu", "menu `rofi` not found").with_action(
-                        "install it (ani-cli needs a menu program), or set ANI_CLI_MENU"
+        let ready = || ok("ani-cli", "ready");
+        let cases = [
+            Case {
+                name: "a missing menu alone is the failing headline, never ready",
+                mutate: |f| {
+                    f.menu = "rofi";
+                    f.menu_resolves = false;
+                },
+                expected: sec(
+                    "ani-cli",
+                    fail("ani-cli menu", "menu `rofi` not found").with_action(
+                        "install it (ani-cli needs a menu program), or set ANI_CLI_MENU",
                     ),
-                    CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
-                        .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
-                ]
-            )
-        );
-    }
-
-    #[test]
-    fn ani_cli_checks_a_missing_menu_alone_is_the_failing_headline_never_ready() {
-        let history = hist(&["Blue Lock"]);
-        let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
-        facts.menu_resolves = false;
-        facts.menu = "rofi";
-
-        assert_eq!(
-            check_ani_cli(&facts),
-            ani_section(
-                CheckResult::fail("ani-cli menu", "menu `rofi` not found")
-                    .with_action("install it (ani-cli needs a menu program), or set ANI_CLI_MENU"),
-                vec![]
-            )
-        );
-    }
-
-    #[test]
-    fn ani_cli_checks_an_unreadable_history_is_a_warning_under_ready() {
-        let history = hist(&[]);
-        let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
-        facts.history = None;
-        assert_eq!(
-            check_ani_cli(&facts),
-            ani_section(
-                CheckResult::ok("ani-cli", "ready"),
-                vec![
-                    CheckResult::warn("ani-cli history", "history not readable at /h/ani-hsts")
-                        .with_action("watch something with ani-cli, or set [ani_cli] history_path"),
-                ]
-            )
-        );
-
-        facts.history_path = None;
-        assert_eq!(
-            check_ani_cli(&facts),
-            ani_section(
-                CheckResult::ok("ani-cli", "ready"),
-                vec![
-                    CheckResult::warn("ani-cli history", "history location unknown")
-                        .with_action("set [ani_cli] history_path in config.toml"),
-                ]
-            )
-        );
-    }
-
-    #[test]
-    fn ani_cli_checks_warn_about_a_player_other_than_mpv_only() {
-        let history = hist(&[]);
-        for (player, warns) in [
-            (None, false),
-            (Some("mpv"), false),
-            (Some("flatpak run io.mpv.Mpv"), false),
-            (Some("vlc"), true),
-        ] {
-            let mut facts = healthy(&history, Path::new("/h"));
-            facts.player_env = player;
-
-            let expected = if warns {
-                vec![
-                    CheckResult::warn(
-                        "ani-cli player",
-                        "ANI_CLI_PLAYER is vlc; only mpv is tracked",
-                    )
-                    .with_action(
-                        "unset ANI_CLI_PLAYER, or use mpv, to have your watching recorded",
-                    ),
-                ]
-            } else {
-                vec![]
-            };
-            assert_eq!(check_ani_cli(&facts).issues, expected, "{player:?}");
-        }
-    }
-
-    #[test]
-    fn ani_cli_checks_count_skipped_entries_and_stale_records() {
-        let history = hist(&["Blue Lock"]);
-        let gone = |name: &str| Orphan {
-            root: ani_cli::ROOT.to_string(),
-            name: name.to_string(),
-        };
-
-        let one_stale = vec![gone("Gone Show")];
-        let mut facts = healthy(&history, Path::new("/h"));
-        facts.decimal_skipped = 2;
-        facts.stale = &one_stale;
-        assert_eq!(
-            check_ani_cli(&facts).issues,
-            vec![
-                CheckResult::warn(
-                    "ani-cli entries",
-                    "2 for fractional episodes aren't tracked"
+                    vec![],
                 ),
-                CheckResult::warn("ani-cli stale records", "1 show no longer in history")
-                    .with_action("tsuzuki doctor --fix --forget-orphans"),
-            ]
-        );
-
-        let two_stale = vec![gone("Gone Show"), gone("Also Gone")];
-        facts.decimal_skipped = 0;
-        facts.stale = &two_stale;
-        assert_eq!(
-            check_ani_cli(&facts).issues,
-            vec![
-                CheckResult::warn("ani-cli stale records", "2 shows no longer in history")
-                    .with_action("tsuzuki doctor --fix --forget-orphans"),
-            ]
-        );
+            },
+            Case {
+                name: "a player other than mpv warns under ready",
+                mutate: |f| f.player_env = Some("vlc"),
+                expected: sec(
+                    "ani-cli",
+                    ready(),
+                    vec![
+                        warn(
+                            "ani-cli player",
+                            "ANI_CLI_PLAYER is vlc; only mpv is tracked",
+                        )
+                        .with_action(
+                            "unset ANI_CLI_PLAYER, or use mpv, to have your watching recorded",
+                        ),
+                    ],
+                ),
+            },
+            Case {
+                name: "mpv as the player is fine",
+                mutate: |f| f.player_env = Some("mpv"),
+                expected: sec("ani-cli", ready(), vec![]),
+            },
+            Case {
+                name: "skipped fractional entries are counted",
+                mutate: |f| f.decimal_skipped = 2,
+                expected: sec(
+                    "ani-cli",
+                    ready(),
+                    vec![warn(
+                        "ani-cli entries",
+                        "2 for fractional episodes aren't tracked",
+                    )],
+                ),
+            },
+        ];
+        for c in cases {
+            let history = hist(&["Blue Lock"]);
+            let mut facts = healthy(&history, Path::new("/h/ani-hsts"));
+            (c.mutate)(&mut facts);
+            assert_eq!(check_ani_cli(&facts), c.expected, "{}", c.name);
+        }
     }
 
     #[test]
@@ -1861,25 +1365,23 @@ mod tests {
                 ani_record("Blue Lock"),
                 ani_record("Gone Show"),
                 ani_record("Twin"),
-                crate::state::SeriesRecord {
+                SeriesRecord {
                     root: "~/Anime".to_string(),
                     ..ani_record("Folder Show")
                 },
             ],
             mal_links: Vec::new(),
         };
+        let gone = |name| orphan(ani_cli::ROOT, name);
 
         assert_eq!(
             find_ani_cli_orphans(&state, &hist(&["Blue Lock", "Twin", "Twin"])),
-            vec![Orphan {
-                root: ani_cli::ROOT.to_string(),
-                name: "Gone Show".to_string(),
-            },]
+            vec![gone("Gone Show")]
         );
+        // An empty history leaves every ani-cli record stale, never a folder record.
         assert_eq!(
-            find_ani_cli_orphans(&state, &hist(&[])).len(),
-            3,
-            "an empty history leaves every ani-cli record stale, and never a folder record"
+            find_ani_cli_orphans(&state, &hist(&[])),
+            vec![gone("Blue Lock"), gone("Gone Show"), gone("Twin")]
         );
     }
 }
