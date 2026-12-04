@@ -648,11 +648,20 @@ fn apply_completion_advance(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Config;
-    use crate::testutil::tempdir;
+    use crate::config::{Config, Exclusion};
+    use crate::testutil::{TempDir, tempdir};
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
+
+    /// A mid-2026 `updated_at`; readings are aged relative to it.
+    const CUTOFF: u64 = 1_790_000_000;
+    const FRESH: u64 = CUTOFF + 60;
+    const STALE: u64 = CUTOFF - 60;
+
+    fn at(unix: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(unix)
+    }
 
     fn default_config(root: &Path) -> Config {
         let mut config = Config::default();
@@ -667,29 +676,18 @@ mod tests {
         fs::File::create(path).unwrap();
     }
 
-    /// Writes a script-log entry for `source` that quit at `position_seconds`
-    /// with no known duration, under a name distinct from other entries in the
-    /// test.
-    fn write_entry(log_dir: &Path, entry_name: &str, source: &Path, position_seconds: f64) {
-        write_script_entry(
-            log_dir,
-            entry_name,
-            source,
-            None,
-            Some(position_seconds),
-            "quit",
-        );
+    fn set_mtime(path: &Path, when: SystemTime) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(when).unwrap();
     }
 
-    /// Writes a `tsuzuki.lua`-style script-log entry file for `source` in
-    /// `log_dir`, under a name distinct from other entries in the test.
-    fn write_script_entry(
+    /// A script-log entry for `source`, its file mtime stamped `mtime_unix`.
+    fn script_entry_at(
         log_dir: &Path,
         entry_name: &str,
         source: &Path,
-        duration: Option<f64>,
-        position: Option<f64>,
-        reason: &str,
+        (duration, position, reason): (Option<f64>, Option<f64>, &str),
+        mtime_unix: u64,
     ) {
         fs::create_dir_all(log_dir).unwrap();
         fs::write(
@@ -702,2004 +700,22 @@ mod tests {
             ),
         )
         .unwrap();
+        set_mtime(&log_dir.join(entry_name), at(mtime_unix));
     }
 
-    fn set_mtime(path: &Path, when: SystemTime) {
-        let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(when).unwrap();
-    }
-
-    #[test]
-    fn a_noise_reading_creates_no_record() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let log_dir = dir.path().join("mpv-log");
-        // 45s is below the default 120s `resume_seconds`.
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 45.0);
-
-        let config = default_config(&root);
-        let mut state = State::default();
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert!(
-            state.series.is_empty(),
-            "a sub-resume_seconds reading must never create a record"
-        );
-    }
-
-    #[test]
-    fn a_noise_reading_leaves_an_existing_real_record_untouched() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 900.0,
-                episode_number: Some(1),
-                updated_at: 12345,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        // A brief reopen leaves a 45s entry that must not overwrite the real 900s.
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 45.0);
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.position_seconds, 900.0,
-            "the real position must survive a noise reading unchanged"
-        );
-        assert_eq!(record.updated_at, 12345, "updated_at must not move either");
-    }
-
-    #[test]
-    fn reconcile_with_no_entries_and_no_record_creates_no_record() {
-        // Absence alone must not create a record.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert!(state.series.is_empty());
-    }
-
-    #[test]
-    fn single_run_chaining_resolves_a_multi_step_binge_in_one_call() {
-        // ep01 has no entry (completed) and ep03 has a real position; one call
-        // resolves from a record still on ep01.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        // No entry for ep01 or ep02.
-        write_entry(&log_dir, "entry3", &series_path.join("ep03.mkv"), 300.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 1100.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.current_relative_path, "Monster/ep03.mkv");
-        assert_eq!(record.position_seconds, 300.0);
-        assert_eq!(record.status, Status::InProgress);
-        assert!(record.updated_at > 1);
-    }
-
-    #[test]
-    fn a_record_whose_series_folder_no_longer_resolves_is_skipped_not_crashed_or_deleted() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(&root).unwrap();
-        // "Monster" is never created on disk, like a moved or deleted folder.
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-
-        let original = SeriesRecord {
-            root: root.to_string_lossy().into_owned(),
-            name: "Monster".to_string(),
-            status: Status::InProgress,
-            current_relative_path: "Monster/ep05.mkv".to_string(),
-            position_seconds: 400.0,
-            episode_number: Some(5),
-            updated_at: 999,
-            mal_episode_awareness: None,
-            season_number: None,
-        };
-        let mut state = State {
-            series: vec![original.clone()],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert_eq!(
-            state.series,
-            vec![original],
-            "an orphaned record must be left completely inert, not crashed on or removed"
-        );
-    }
-
-    #[test]
-    fn a_real_bookmark_creates_a_brand_new_record_for_a_never_tracked_series() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(&log_dir, "entry1", &series_path.join("ep02.mkv"), 500.0);
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 500.0);
-    }
-
-    #[test]
-    fn reconcile_own_write_is_stable_across_a_second_call_with_nothing_new_on_disk() {
-        // `updated_at` is pinned to 1 so any rewrite shows up as a change.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 400.0);
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        state.series[0].updated_at = 1;
-        let after_first_call = state.series[0].clone();
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert_eq!(state.series[0], after_first_call);
-    }
-
-    #[test]
-    fn a_dropped_series_with_a_bookmark_older_than_the_drop_stays_dropped_across_reconcile_calls() {
-        // A leftover bookmark must never reactivate a dropped series, however
-        // many times reconcile runs.
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-        write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 300.0);
-        set_mtime(&log_dir.join("w1"), at(CUTOFF - 60));
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Dropped,
-            "Monster/ep01.mkv",
-            300.0,
-            1,
-        );
-        let mut state = State {
-            series: vec![original.clone()],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series, vec![original]);
-    }
-
-    #[test]
-    fn dropped_or_completed_record_reopened_at_the_stored_position_becomes_in_progress() {
-        // Reopening and quitting right away rewrites the bookmark with the
-        // same path and position; after the drop that is still new watching.
-        for status in [Status::Dropped, Status::Completed] {
-            let dir = tempdir().unwrap();
-            let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-            write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 300.0);
-            set_mtime(&log_dir.join("w1"), at(CUTOFF + 60));
-            let mut state = State {
-                series: vec![record_at(
-                    &root,
-                    "Monster",
-                    status,
-                    "Monster/ep01.mkv",
-                    300.0,
-                    1,
-                )],
-                mal_links: Vec::new(),
-            };
-
-            run_reconcile(&config, &mut state, &log_dir);
-
-            let record = &state.series[0];
-            assert_eq!(record.status, Status::InProgress, "{status:?}");
-            assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-            assert_eq!(record.position_seconds, 300.0);
-            assert!(
-                record.updated_at > CUTOFF,
-                "{status:?} must record the change"
-            );
-        }
-    }
-
-    #[test]
-    fn opening_an_episode_of_a_dropped_series_flips_it_back_to_in_progress() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        // Opens episode 1 directly.
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 400.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Dropped,
-                current_relative_path: "Monster/ep02.mkv".to_string(),
-                position_seconds: 0.0,
-                episode_number: None,
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 400.0);
-    }
-
-    #[test]
-    fn a_completed_series_reopened_on_episode_one_restarts_as_in_progress() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        // Opens episode 1 directly.
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 400.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Completed,
-                current_relative_path: "Monster/ep02.mkv".to_string(),
-                position_seconds: 1400.0,
-                episode_number: Some(2),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 400.0);
-    }
-
-    #[test]
-    fn an_unchanged_bookmark_never_flips_a_paused_series_back_to_in_progress() {
-        // The paused episode's entry is unchanged; only a change may reactivate.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 400.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Paused,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 400.0,
-                episode_number: Some(1),
-                updated_at: 42,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::Paused);
-        assert_eq!(record.updated_at, 42);
-    }
-
-    #[test]
-    fn a_paused_series_reactivates_when_a_new_real_bookmark_appears_on_a_later_episode() {
-        // Opening a later episode directly moves a paused series forward and
-        // reactivates it.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        // ep01's own old bookmark is still there, completely unchanged...
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 200.0);
-        // ...but the user has since opened ep03 directly and quit mid-file.
-        write_entry(&log_dir, "entry3", &series_path.join("ep03.mkv"), 500.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Paused,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 200.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.status,
-            Status::InProgress,
-            "a genuinely later real bookmark must reactivate a paused series"
-        );
-        assert_eq!(record.current_relative_path, "Monster/ep03.mkv");
-        assert_eq!(record.position_seconds, 500.0);
-        assert!(record.updated_at > 1);
-    }
-
-    #[test]
-    fn a_duration_based_completed_reading_is_treated_like_absence_and_scanning_continues() {
-        // 5.0s duration, `resume_seconds=1`, `completion_remaining_seconds=2`:
-        // quitting at 4.0s classifies as Completed, so the scan continues past it.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        fs::create_dir_all(&series_path).unwrap();
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        let log_dir = dir.path().join("mpv-log");
-
-        // ep01: 4.0s of 5.0s -> Completed.
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-        // ep02: 1.5s of 5.0s -> Resume.
-        write_script_entry(
-            &log_dir,
-            "entry2",
-            &series_path.join("ep02.mkv"),
-            Some(5.0),
-            Some(1.5),
-            "quit",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.current_relative_path, "Monster/ep02.mkv",
-            "a Completed-classified entry on ep01 must not be the landing point"
-        );
-        assert_eq!(record.position_seconds, 1.5);
-    }
-
-    #[test]
-    fn a_completed_reading_on_the_last_episode_marks_completed_instead_of_freezing_or_updating_in_place()
-     {
-        // With one episode, completing it has no next episode, so the series
-        // becomes Completed.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        fs::create_dir_all(&series_path).unwrap();
-        touch(&series_path.join("ep01.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        let log_dir = dir.path().join("mpv-log");
-
-        let mut state = State::default();
-
-        // Call 1: 1.5s of 5.0s -> Resume.
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(1.5),
-            "quit",
-        );
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.position_seconds, 1.5);
-        assert_eq!(record.status, Status::InProgress);
-
-        // Call 2: 4.0s of 5.0s -> Completed on the only episode.
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.status,
-            Status::Completed,
-            "completing the series' actual last episode must mark it Completed"
-        );
-        // The stored position stays as it was.
-        assert_eq!(record.position_seconds, 1.5);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        // Sync reads the finale as fully watched.
-        assert_eq!(crate::sync::local_effective_episode(record), 1);
-
-        // Overview shows "Rewatch?", not "Resume".
-        assert_eq!(
-            crate::overview::start_display_word(Some(record.status)),
-            "Rewatch?"
-        );
-
-        // Call 3: nothing changed on disk, so nothing changes.
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::Completed);
-        assert_eq!(record.position_seconds, 1.5);
-    }
-
-    /// Two-episode (or three-episode) series `Monster` with `resume_seconds=1`
-    /// and `completion_remaining_seconds=2`. Returns the config, log dir,
-    /// series path and root.
-    fn monster_fixture(dir: &Path, episodes: &[&str]) -> (Config, PathBuf, PathBuf, PathBuf) {
-        let root = dir.join("Anime");
-        let series_path = root.join("Monster");
-        for ep in episodes {
-            touch(&series_path.join(ep));
-        }
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        (config, dir.join("mpv-log"), series_path, root)
-    }
-
-    #[test]
-    fn a_completed_reading_on_the_last_episode_newer_than_an_earlier_resume_marks_series_completed()
-    {
-        let dir = tempdir().unwrap();
-        let (config, log_dir, series_path, root) =
-            monster_fixture(dir.path(), &["ep01.mkv", "ep02.mkv"]);
-        let mut state = State::default();
-
-        // ep01: 1.5s of 5.0s -> Resume, written first.
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(1.5),
-            "stop",
-        );
-        set_mtime(&log_dir.join("entry1"), at(0));
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-
-        // ep02 (final): 4.0s of 5.0s -> Completed, written later.
-        write_script_entry(
-            &log_dir,
-            "entry2",
-            &series_path.join("ep02.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-        set_mtime(&log_dir.join("entry2"), at(60));
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::Completed);
-        assert_eq!(record.episode_number, Some(2));
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 1.5);
-    }
-
-    #[test]
-    fn a_completed_reading_newer_than_an_earlier_resume_advances_past_it_to_the_next_episode() {
-        let dir = tempdir().unwrap();
-        let (config, log_dir, series_path, root) =
-            monster_fixture(dir.path(), &["ep01.mkv", "ep02.mkv", "ep03.mkv"]);
-        let mut state = State::default();
-
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(1.5),
-            "stop",
-        );
-        set_mtime(&log_dir.join("entry1"), at(0));
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        write_script_entry(
-            &log_dir,
-            "entry2",
-            &series_path.join("ep02.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-        set_mtime(&log_dir.join("entry2"), at(60));
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep03.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(3));
-    }
-
-    #[test]
-    fn a_completed_reading_not_newer_than_the_resume_ahead_of_it_keeps_the_resume() {
-        // Older, and equal-mtime, completed readings on a later episode lose.
-        for completed_at in [5, 10] {
-            let dir = tempdir().unwrap();
-            let (config, log_dir, series_path, root) =
-                monster_fixture(dir.path(), &["ep01.mkv", "ep02.mkv"]);
-            let mut state = State::default();
-
-            write_script_entry(
-                &log_dir,
-                "entry1",
-                &series_path.join("ep01.mkv"),
-                Some(5.0),
-                Some(1.5),
-                "stop",
-            );
-            set_mtime(&log_dir.join("entry1"), at(10));
-            write_script_entry(
-                &log_dir,
-                "entry2",
-                &series_path.join("ep02.mkv"),
-                Some(5.0),
-                Some(4.0),
-                "quit",
-            );
-            set_mtime(&log_dir.join("entry2"), at(completed_at));
-            reconcile_with_script_log_dirs(
-                &config,
-                &mut state,
-                None,
-                std::slice::from_ref(&log_dir),
-            );
-
-            let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-            assert_eq!(
-                record.status,
-                Status::InProgress,
-                "completed_at={completed_at}"
-            );
-            assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-            assert_eq!(record.position_seconds, 1.5);
-        }
-    }
-
-    #[test]
-    fn absence_alone_never_advances_or_mutates_the_record() {
-        // Absence alone never justifies a mutation, so ep01's stored position
-        // must survive.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-
-        // No entry for ep01 and nothing for ep02.
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 1100.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 1100.0);
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.updated_at, 1);
-    }
-
-    #[test]
-    fn a_sub_threshold_reading_on_the_next_episode_does_not_corroborate_the_current_ones_absence() {
-        // ep01's entry is gone and ep02 has only a sub-threshold reading, so the
-        // record stays on ep01 at its last real position.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-
-        // ep02: 60s, below the 120s default `resume_seconds`.
-        write_entry(&log_dir, "entry2", &series_path.join("ep02.mkv"), 60.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 600.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 600.0);
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.updated_at, 1);
-    }
-
-    #[test]
-    fn current_episode_completes_and_next_episode_already_has_its_own_real_resume_bookmark() {
-        // A real `Resume` ahead is found by the scan; completion advance never runs.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        // No entry for ep01; a real bookmark on ep02.
-        write_entry(&log_dir, "entry2", &series_path.join("ep02.mkv"), 700.0);
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 1100.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(
-            record.position_seconds, 700.0,
-            "must land on ep02's own real position, not position 0"
-        );
-        assert_eq!(record.status, Status::InProgress);
-    }
-
-    #[test]
-    fn current_episode_completes_then_next_also_completes_then_a_third_blank_episode_in_one_call() {
-        // ep01 has no entry, ep02 is Completed and ep03 is blank, so one call lands
-        // on ep03.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        fs::create_dir_all(&series_path).unwrap();
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        let log_dir = dir.path().join("mpv-log");
-        // ep01: no entry. ep02: 4.0s of 5.0s -> Completed.
-        // ep03: no entry.
-        write_script_entry(
-            &log_dir,
-            "entry2",
-            &series_path.join("ep02.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 1100.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.current_relative_path, "Monster/ep03.mkv",
-            "must chain past both ep01's absence and ep02's own separate completion in one call"
-        );
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.status, Status::InProgress);
-    }
-
-    #[test]
-    fn single_run_chains_through_both_completion_signals_and_an_ordinary_resume() {
-        // ep01 has no entry, ep02 is Completed and ep03 has a real position, so one
-        // call lands on ep03.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        fs::create_dir_all(&series_path).unwrap();
-        // ep01 has no entry, so no content is needed.
-        touch(&series_path.join("ep01.mkv"));
-        // ep02 and ep03 carry a 5.0s duration in their entries.
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        let log_dir = dir.path().join("mpv-log");
-
-        // ep01: no entry.
-        // ep02: 4.0s of 5.0s -> Completed.
-        write_script_entry(
-            &log_dir,
-            "entry2",
-            &series_path.join("ep02.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-        // ep03: 1.5s of 5.0s -> Resume.
-        write_script_entry(
-            &log_dir,
-            "entry3",
-            &series_path.join("ep03.mkv"),
-            Some(5.0),
-            Some(1.5),
-            "quit",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 3.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.current_relative_path, "Monster/ep03.mkv",
-            "must chain past both ep01's absence and ep02's Completed reading in one call"
-        );
-        assert_eq!(record.position_seconds, 1.5);
-        assert_eq!(record.status, Status::InProgress);
-    }
-
-    #[test]
-    fn composable_roots_resolve_to_the_most_specific_matching_root() {
-        let dir = tempdir().unwrap();
-        let anime_root = dir.path().join("Anime");
-        let rewatches_root = anime_root.join("Rewatches");
-        let series_path = rewatches_root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime_root.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatches_root.to_string_lossy().into_owned());
-
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 300.0);
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert_eq!(state.series.len(), 1);
-        let record = &state.series[0];
-        assert_eq!(record.root, rewatches_root.to_string_lossy());
-        assert_eq!(record.name, "Monster");
-    }
-
-    #[test]
-    fn a_stale_record_for_a_nested_root_as_its_parents_series_is_left_untouched() {
-        let dir = tempdir().unwrap();
-        let anime_root = dir.path().join("Anime");
-        let rewatches_root = anime_root.join("Rewatches");
-        let series_path = rewatches_root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let mut config = Config::default();
-        config
-            .roots
-            .paths
-            .push(anime_root.to_string_lossy().into_owned());
-        config
-            .roots
-            .paths
-            .push(rewatches_root.to_string_lossy().into_owned());
-
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(&log_dir, "entry1", &series_path.join("ep01.mkv"), 300.0);
-
-        let stale = SeriesRecord {
-            root: anime_root.to_string_lossy().into_owned(),
-            name: "Rewatches".to_string(),
-            status: Status::InProgress,
-            current_relative_path: "Rewatches/Monster/ep01.mkv".to_string(),
-            position_seconds: 10.0,
-            episode_number: Some(1),
-            updated_at: 5,
-            mal_episode_awareness: None,
-            season_number: None,
-        };
-        let mut state = State {
-            series: vec![stale.clone()],
-            mal_links: Vec::new(),
-        };
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        assert_eq!(state.series.len(), 2);
-        assert_eq!(state.series[0], stale);
-        assert_eq!(state.series[1].root, rewatches_root.to_string_lossy());
-        assert_eq!(state.series[1].name, "Monster");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_symlinked_series_folder_reconciles_correctly() {
-        // A symlinked series folder pointing outside the root must still
-        // reconcile.
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        fs::create_dir_all(&root).unwrap();
-
-        let real_storage = dir.path().join("real_storage").join("Dungeon Meshi");
-        let release_dir = real_storage.join("[1080p WEBRip][EMBER]");
-        fs::create_dir_all(&release_dir).unwrap();
-        touch(&release_dir.join("Dungeon Meshi - S01E01.mkv"));
-        symlink(&real_storage, root.join("Dungeon Meshi")).unwrap();
-
-        // A plain sibling series keeps working.
-        touch(&root.join("Shokei Shoujo").join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(
-            &log_dir,
-            "entry-symlinked",
-            &root
-                .join("Dungeon Meshi")
-                .join("[1080p WEBRip][EMBER]")
-                .join("Dungeon Meshi - S01E01.mkv"),
-            685.852,
-        );
-        write_entry(
-            &log_dir,
-            "entry-ordinary",
-            &root.join("Shokei Shoujo").join("ep01.mkv"),
-            551.259,
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let symlinked = state.find(&root.to_string_lossy(), "Dungeon Meshi");
-        assert!(
-            symlinked.is_some(),
-            "a real bookmark for a symlinked series folder must create a record, not be \
-             silently dropped"
-        );
-        let symlinked = symlinked.unwrap();
-        assert_eq!(symlinked.status, Status::InProgress);
-        assert_eq!(symlinked.position_seconds, 685.852);
-
-        let ordinary = state
-            .find(&root.to_string_lossy(), "Shokei Shoujo")
-            .expect("the ordinary, non-symlinked sibling series must still reconcile correctly");
-        assert_eq!(ordinary.status, Status::InProgress);
-        assert_eq!(ordinary.position_seconds, 551.259);
-    }
-
-    // --- reading classification ---
-
-    fn reading(duration: Option<f64>, position: Option<f64>, reason: &str) -> ScriptLogEntry {
-        ScriptLogEntry {
-            source_path: PathBuf::from("/Anime/Show/ep01.mkv"),
-            duration,
-            position,
-            reason: reason.to_string(),
-            title: None,
-            mtime: SystemTime::UNIX_EPOCH,
-        }
-    }
-
-    #[test]
-    fn classify_entry_eof_is_completed_regardless_of_position_or_duration() {
-        for entry in [
-            reading(None, Some(3.0), "eof"),
-            reading(None, None, "eof"),
-            reading(Some(1000.0), Some(3.0), "eof"),
-        ] {
-            assert_eq!(
-                classify_entry(&entry, 120, 180),
-                Some(PlaybackAction::Completed),
-                "{entry:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn classify_entry_position_below_resume_threshold_is_no_signal() {
-        assert_eq!(
-            classify_entry(&reading(None, Some(119.9), "stop"), 120, 180),
-            None
-        );
-        assert_eq!(
-            classify_entry(&reading(None, Some(0.0), "stop"), 120, 180),
-            None
-        );
-    }
-
-    #[test]
-    fn classify_entry_position_at_and_above_resume_threshold_resumes() {
-        assert_eq!(
-            classify_entry(&reading(None, Some(120.0), "quit"), 120, 180),
-            Some(PlaybackAction::Resume(120.0))
-        );
-        assert_eq!(
-            classify_entry(&reading(None, Some(120.1), "quit"), 120, 180),
-            Some(PlaybackAction::Resume(120.1))
-        );
-    }
-
-    #[test]
-    fn classify_entry_non_eof_with_no_position_is_no_signal() {
-        assert_eq!(
-            classify_entry(&reading(Some(1000.0), None, "quit"), 120, 180),
-            None
-        );
-    }
-
-    #[test]
-    fn classify_entry_remaining_above_at_and_below_the_completion_threshold() {
-        // Duration 1000, completion window 180s: remaining 180.1, 180.0, 179.9.
-        assert_eq!(
-            classify_entry(&reading(Some(1000.0), Some(819.9), "quit"), 120, 180),
-            Some(PlaybackAction::Resume(819.9))
-        );
-        assert_eq!(
-            classify_entry(&reading(Some(1000.0), Some(820.0), "quit"), 120, 180),
-            Some(PlaybackAction::Completed)
-        );
-        assert_eq!(
-            classify_entry(&reading(Some(1000.0), Some(820.1), "quit"), 120, 180),
-            Some(PlaybackAction::Completed)
-        );
-    }
-
-    #[test]
-    fn classify_entry_short_file_position_below_resume_wins_over_completion() {
-        // Duration 100, position 50: inside the completion window, but below `resume_seconds`.
-        assert_eq!(
-            classify_entry(&reading(Some(100.0), Some(50.0), "quit"), 120, 180),
-            None
-        );
-    }
-
-    #[test]
-    fn classify_entry_without_a_duration_never_completes_from_position_alone() {
-        assert_eq!(
-            classify_entry(&reading(None, Some(99_999.0), "quit"), 120, 180),
-            Some(PlaybackAction::Resume(99_999.0))
-        );
-    }
-
-    #[test]
-    fn classify_entry_non_eof_reasons_all_classify_by_position_and_duration() {
-        for reason in ["stop", "quit", "error", "unknown"] {
-            assert_eq!(
-                classify_entry(&reading(Some(1000.0), Some(500.0), reason), 120, 180),
-                Some(PlaybackAction::Resume(500.0)),
-                "{reason}"
-            );
-        }
-    }
-
-    // --- end-to-end `reconcile()`, both candidate sources ---
-
-    #[test]
-    fn a_never_tracked_single_episode_series_completed_via_script_eof_marks_completed() {
-        // A brand-new series whose only activity is a `Completed` reading still
-        // gets a record.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state
-            .find(&root.to_string_lossy(), "Monster")
-            .expect("a never-tracked series completed on its only episode must get a record");
-        assert_eq!(
-            record.status,
-            Status::Completed,
-            "the series' one and only episode completing must mark it Completed, not leave it \
-             invisible"
-        );
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-    }
-
-    #[test]
-    fn a_never_tracked_series_completed_on_a_non_last_episode_lands_on_the_next_one() {
-        // ep01 completes with no prior record and a next episode exists: lands on
-        // ep02 at position 0.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state
-            .find(&root.to_string_lossy(), "Monster")
-            .expect("a never-tracked series completed on a non-last episode must get a record");
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-    }
-
-    #[test]
-    fn a_never_tracked_series_completed_via_a_duration_based_reading_also_gets_a_record() {
-        // Same for a quit reading inside the completion window.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        fs::create_dir_all(&series_path).unwrap();
-        touch(&series_path.join("ep01.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.resume_seconds = 1;
-        config.thresholds.completion_remaining_seconds = 2;
-        let log_dir = dir.path().join("mpv-log");
-        // 4.0s of 5.0s -> Completed.
-        write_script_entry(
-            &log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(5.0),
-            Some(4.0),
-            "quit",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let record = state.find(&root.to_string_lossy(), "Monster").expect(
-            "a never-tracked series completed via a duration-based reading must get a record",
-        );
-        assert_eq!(record.status, Status::Completed);
-    }
-
-    #[test]
-    fn a_dropped_record_with_a_fresh_completed_reading_advances_to_the_next_episode() {
-        // A finished episode read after the drop is new activity, like a `Resume`.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // A fresh `eof` on ep01.
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Dropped,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 0.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(2));
-    }
-
-    #[test]
-    fn a_completed_record_with_a_fresh_completed_reading_advances_to_the_next_episode() {
-        // Rewatching a finished series: a finished episode is new activity.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // A fresh `eof` on ep01.
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::Completed,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 0.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(2));
-    }
-
-    #[test]
-    fn script_only_eof_on_the_last_episode_marks_completed_flagship() {
-        // A lone `eof` on the last episode completes the series, with no earlier
-        // reading for it.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry-ep02",
-            &series_path.join("ep02.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep02.mkv".to_string(),
-                position_seconds: 900.0,
-                episode_number: Some(2),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.status,
-            Status::Completed,
-            "a script-only eof reading on the series' last episode must mark it Completed"
-        );
-        // The stored position and path are untouched.
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 900.0);
-    }
-
-    #[test]
-    fn a_multi_hop_completion_chain_lands_episode_number_on_the_true_final_episode_before_completing()
-     {
-        // A walk chaining through several completed episodes to the end must set
-        // `episode_number` to the final episode's.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-        touch(&series_path.join("ep04.mkv"));
-        touch(&series_path.join("ep05.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // ep02 through ep05 all classify Completed (script `eof`).
-        for (file_name, entry_name) in [
-            ("ep02.mkv", "entry-ep02"),
-            ("ep03.mkv", "entry-ep03"),
-            ("ep04.mkv", "entry-ep04"),
-            ("ep05.mkv", "entry-ep05"),
-        ] {
-            write_script_entry(
-                &script_log_dir,
-                entry_name,
-                &series_path.join(file_name),
-                Some(1420.0),
-                Some(1415.0),
-                "eof",
-            );
-        }
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep02.mkv".to_string(),
-                position_seconds: 1200.0,
-                episode_number: Some(2),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.status,
-            Status::Completed,
-            "chaining through every remaining episode's completion must still mark it Completed"
-        );
-        assert_eq!(
-            record.episode_number,
-            Some(5),
-            "episode_number must land on the true final episode (5), not freeze at the \
-             starting cursor's episode (2), regardless of how many episodes were chained \
-             through"
-        );
-        // Path and position are unchanged; only `episode_number` moves.
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 1200.0);
-    }
-
-    #[test]
-    fn script_only_eof_on_a_non_last_episode_advances_the_cursor() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        touch(&series_path.join("ep02.mkv"));
-        touch(&series_path.join("ep03.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // ep01: script-only `eof`. ep02 and ep03: nothing from either source.
-        write_script_entry(
-            &script_log_dir,
-            "entry-ep01",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1418.0),
-            "eof",
-        );
-
-        let mut state = State {
-            series: vec![SeriesRecord {
-                root: root.to_string_lossy().into_owned(),
-                name: "Monster".to_string(),
-                status: Status::InProgress,
-                current_relative_path: "Monster/ep01.mkv".to_string(),
-                position_seconds: 1100.0,
-                episode_number: Some(1),
-                updated_at: 1,
-                mal_episode_awareness: None,
-                season_number: None,
-            }],
-
-            mal_links: Vec::new(),
-        };
-
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.status, Status::InProgress);
-    }
-
-    #[test]
-    fn script_reason_stop_with_a_real_position_is_treated_as_an_ordinary_resume() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            None,
-            Some(400.0),
-            "stop",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 400.0);
-    }
-
-    #[test]
-    fn script_reason_stop_below_resume_threshold_creates_no_record() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // 45s is below the default 120s `resume_seconds`.
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            None,
-            Some(45.0),
-            "stop",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        assert!(
-            state.series.is_empty(),
-            "a sub-resume_seconds script reading must never create a record"
-        );
-    }
-
-    #[test]
-    fn script_reason_redirect_is_discarded_and_never_becomes_a_candidate() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        // A `redirect` entry never counts as activity, whatever its position.
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1000.0),
-            Some(950.0),
-            "redirect",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        assert!(
-            state.series.is_empty(),
-            "a redirect entry must never become a candidate, regardless of its position"
-        );
-    }
-
-    #[test]
-    fn a_malformed_script_log_file_alongside_a_valid_one_does_not_abort_the_scan() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&script_log_dir).unwrap();
-        fs::write(
-            script_log_dir.join("malformed"),
-            "garbage, not an entry at all\n",
-        )
-        .unwrap();
-        write_script_entry(
-            &script_log_dir,
-            "valid",
-            &series_path.join("ep01.mkv"),
-            None,
-            Some(400.0),
-            "quit",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            record.position_seconds, 400.0,
-            "the valid entry must still be picked up despite a malformed sibling file"
-        );
-    }
-
-    #[test]
-    fn reconcile_twice_against_a_script_log_entry_older_than_the_drop_is_a_no_op() {
-        // Script-log entries persist on disk, so an `eof` written before the
-        // drop must not look like new activity on any later reconcile.
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, script_log_dir) = monster_library(dir.path(), 2);
+    /// A quit at `position_seconds`, no known duration, fresh.
+    fn write_entry(log_dir: &Path, entry_name: &str, source: &Path, position_seconds: f64) {
         script_entry_at(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1418.0),
-            "eof",
-            CUTOFF - 60,
-        );
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Dropped,
-            "Monster/ep01.mkv",
-            300.0,
-            1,
-        );
-        let mut state = State {
-            series: vec![original.clone()],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &script_log_dir);
-        run_reconcile(&config, &mut state, &script_log_dir);
-
-        assert_eq!(state.series, vec![original]);
-    }
-
-    // --- auto_pause_days ---
-
-    fn idle_in_progress_record(root: &Path, name: &str, updated_at: u64) -> SeriesRecord {
-        SeriesRecord {
-            root: root.to_string_lossy().into_owned(),
-            name: name.to_string(),
-            status: Status::InProgress,
-            current_relative_path: format!("{name}/ep01.mkv"),
-            position_seconds: 500.0,
-            episode_number: Some(1),
-            updated_at,
-            mal_episode_awareness: None,
-            season_number: None,
-        }
-    }
-
-    #[test]
-    fn auto_pause_days_zero_never_pauses_no_matter_how_old() {
-        // 0 disables auto-pause entirely.
-        let mut state = State {
-            series: vec![idle_in_progress_record(Path::new("~/Anime"), "Monster", 0)],
-            mal_links: Vec::new(),
-        };
-        apply_idle_auto_pause(&mut state, 0, 10_000_000_000);
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(
-            state.series[0].updated_at, 0,
-            "a disabled pass must not touch updated_at either"
+            log_dir,
+            entry_name,
+            source,
+            (None, Some(position_seconds), "quit"),
+            FRESH,
         );
     }
 
-    #[test]
-    fn a_nonzero_auto_pause_days_pauses_a_genuinely_idle_series() {
-        let now = 10 * 86_400; // day 10
-        let updated_at = 0; // idle for exactly 10 days
-        let mut state = State {
-            series: vec![idle_in_progress_record(
-                Path::new("~/Anime"),
-                "Monster",
-                updated_at,
-            )],
-            mal_links: Vec::new(),
-        };
-        apply_idle_auto_pause(&mut state, 10, now);
-        let record = &state.series[0];
-        assert_eq!(record.status, Status::Paused);
-        assert_eq!(
-            record.updated_at, now,
-            "the transition itself is a genuine, persisted change and must bump updated_at, \
-             matching pause_drop::pause's own precedent"
-        );
-        // Idleness only reaches Paused; position and episode are unchanged.
-        assert_eq!(record.position_seconds, 500.0);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-    }
-
-    #[test]
-    fn a_series_idle_for_fewer_than_auto_pause_days_stays_in_progress() {
-        let now = 5 * 86_400; // day 5
-        let updated_at = 0;
-        let mut state = State {
-            series: vec![idle_in_progress_record(
-                Path::new("~/Anime"),
-                "Monster",
-                updated_at,
-            )],
-            mal_links: Vec::new(),
-        };
-        // 10-day threshold, 5 days idle.
-        apply_idle_auto_pause(&mut state, 10, now);
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].updated_at, updated_at);
-    }
-
-    #[test]
-    fn already_paused_and_dropped_records_are_left_alone_regardless_of_age() {
-        let ancient = 0u64;
-        let now = 100 * 86_400;
-        let mut state = State {
-            series: vec![
-                SeriesRecord {
-                    status: Status::Paused,
-                    ..idle_in_progress_record(Path::new("~/Anime"), "AlreadyPaused", ancient)
-                },
-                SeriesRecord {
-                    status: Status::Dropped,
-                    ..idle_in_progress_record(Path::new("~/Anime"), "AlreadyDropped", ancient)
-                },
-                SeriesRecord {
-                    status: Status::Completed,
-                    ..idle_in_progress_record(Path::new("~/Anime"), "AlreadyCompleted", ancient)
-                },
-            ],
-            mal_links: Vec::new(),
-        };
-        apply_idle_auto_pause(&mut state, 1, now);
-        assert_eq!(state.series[0].status, Status::Paused);
-        assert_eq!(
-            state.series[0].updated_at, ancient,
-            "no transition occurred, no bump"
-        );
-        assert_eq!(state.series[1].status, Status::Dropped);
-        assert_eq!(
-            state.series[1].updated_at, ancient,
-            "Dropped -> Paused does not exist; idleness must never invent it"
-        );
-        assert_eq!(state.series[2].status, Status::Completed);
-        assert_eq!(
-            state.series[2].updated_at, ancient,
-            "a finished series is never idle-paused"
-        );
-    }
-
-    #[test]
-    fn reconcile_wires_auto_pause_days_end_to_end_and_never_immediately_repauses_fresh_activity() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let idle_series = root.join("Monster");
-        let fresh_series = root.join("Naruto");
-        touch(&idle_series.join("ep01.mkv"));
-        touch(&fresh_series.join("ep01.mkv"));
-
-        let mut config = default_config(&root);
-        config.thresholds.auto_pause_days = 7;
-        let log_dir = dir.path().join("mpv-log");
-
-        let long_ago = now_unix().saturating_sub(30 * 86_400);
-        let mut state = State {
-            series: vec![
-                // No activity this run; idle 30 days against a 7-day threshold.
-                idle_in_progress_record(&root, "Monster", long_ago),
-            ],
-            mal_links: Vec::new(),
-        };
-
-        // Naruto has a new bookmark in this very call, so it must not be
-        // idle-paused.
-        write_entry(&log_dir, "entry1", &fresh_series.join("ep01.mkv"), 300.0);
-
-        reconcile_with_script_log_dirs(&config, &mut state, None, std::slice::from_ref(&log_dir));
-
-        let monster = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(
-            monster.status,
-            Status::Paused,
-            "a genuinely idle in_progress series must be auto-paused end to end"
-        );
-
-        let naruto = state.find(&root.to_string_lossy(), "Naruto").unwrap();
-        assert_eq!(
-            naruto.status,
-            Status::InProgress,
-            "fresh activity observed in this same reconcile pass must never be immediately \
-             auto-paused"
-        );
-    }
-
-    #[test]
-    fn set_mtime_helper_actually_changes_mtime() {
-        // Guards against `set_mtime` silently doing nothing.
-        let dir = tempdir().unwrap();
-        let path = dir.path().join("f");
-        fs::write(&path, b"x").unwrap();
-        let when = SystemTime::now() - Duration::from_secs(3600);
-        set_mtime(&path, when);
-        let got = fs::metadata(&path).unwrap().modified().unwrap();
-        assert!(got <= SystemTime::now() - Duration::from_secs(3000));
-    }
-
-    fn in_progress_record(root: &Path, position: f64) -> SeriesRecord {
-        SeriesRecord {
-            root: root.to_string_lossy().into_owned(),
-            name: "Monster".to_string(),
-            status: Status::InProgress,
-            current_relative_path: "Monster/ep01.mkv".to_string(),
-            position_seconds: position,
-            episode_number: Some(1),
-            updated_at: 1,
-            mal_episode_awareness: None,
-            season_number: None,
-        }
-    }
-
-    fn reconcile_with_one_script_stop(position: f64, record: SeriesRecord, root: &Path) -> State {
-        let dir = tempdir().unwrap();
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        let config = default_config(root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            None,
-            Some(position),
-            "stop",
-        );
-        let mut state = State {
-            series: vec![record],
-            mal_links: Vec::new(),
-        };
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-        state
-    }
-
-    #[test]
-    fn reconcile_script_stop_matching_an_in_progress_record_leaves_it_byte_identical() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let record = in_progress_record(&root, 400.0);
-
-        let state = reconcile_with_one_script_stop(400.0, record.clone(), &root);
-
-        assert_eq!(state.series, vec![record]);
-    }
-
-    #[test]
-    fn reconcile_script_stop_just_below_resume_seconds_leaves_an_existing_record_untouched() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let record = in_progress_record(&root, 900.0);
-
-        let state = reconcile_with_one_script_stop(119.9, record.clone(), &root);
-
-        assert_eq!(state.series, vec![record]);
-    }
-
-    #[test]
-    fn reconcile_script_stop_exactly_at_resume_seconds_counts_as_real_activity() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let record = in_progress_record(&root, 900.0);
-
-        let state = reconcile_with_one_script_stop(120.0, record, &root);
-
-        assert_eq!(state.series.len(), 1);
-        assert_eq!(state.series[0].position_seconds, 120.0);
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(state.series[0].episode_number, Some(1));
-    }
-
-    #[test]
-    fn reconcile_script_stop_exactly_at_resume_seconds_creates_a_record_for_an_untracked_series() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        touch(&series_path.join("ep01.mkv"));
-        let config = default_config(&root);
-        let script_log_dir = dir.path().join("mpv-log");
-        write_script_entry(
-            &script_log_dir,
-            "entry1",
-            &series_path.join("ep01.mkv"),
-            None,
-            Some(120.0),
-            "stop",
-        );
-
-        let mut state = State::default();
-        reconcile_with_script_log_dirs(
-            &config,
-            &mut state,
-            None,
-            std::slice::from_ref(&script_log_dir),
-        );
-
-        assert_eq!(state.series.len(), 1);
-        assert_eq!(state.series[0].name, "Monster");
-        assert_eq!(state.series[0].position_seconds, 120.0);
-        assert_eq!(state.series[0].status, Status::InProgress);
-    }
-
-    // --- Dropped/completed records react to readings newer than `updated_at` ---
-
-    /// A mid-2026 `updated_at` for records whose entries are aged relative to it.
-    const CUTOFF: u64 = 1_790_000_000;
-
-    fn at(unix: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(unix)
+    fn run_reconcile(config: &Config, state: &mut State, log_dir: &Path) {
+        reconcile_with_script_log_dirs(config, state, None, &[log_dir.to_path_buf()]);
     }
 
     fn record_at(
@@ -2723,345 +739,741 @@ mod tests {
         }
     }
 
-    /// Writes a script-log entry and stamps its mtime at `mtime_unix`.
-    fn script_entry_at(
-        log_dir: &Path,
-        entry_name: &str,
-        source: &Path,
-        duration: Option<f64>,
-        position: Option<f64>,
-        reason: &str,
-        mtime_unix: u64,
-    ) {
-        write_script_entry(log_dir, entry_name, source, duration, position, reason);
-        set_mtime(&log_dir.join(entry_name), at(mtime_unix));
+    // --- harness: one `Monster` series under `Anime`, readings planted per file ---
+
+    /// What mpv logged for one episode file.
+    #[derive(Clone, Copy)]
+    enum Rd {
+        /// Played to the end of a 1420s file.
+        Eof,
+        /// Quit at the position of a 2400s file.
+        Quit(f64),
+        /// Quit at the position, duration unknown.
+        NoDuration(f64),
+        /// Quit 20s before the end of a 1420s file, inside the completion window.
+        NearEnd,
     }
 
-    /// A library of `Monster` with `episodes` files, and the path of its
-    /// (not yet created) script-log dir.
-    fn monster_library(dir: &Path, episodes: usize) -> (PathBuf, PathBuf, Config, PathBuf) {
-        let root = dir.join("Anime");
-        let series_path = root.join("Monster");
-        for n in 1..=episodes {
-            touch(&series_path.join(format!("ep{n:02}.mkv")));
-        }
-        let config = default_config(&root);
-        (root, series_path, config, dir.join("mpv-log"))
-    }
-
-    fn run_reconcile(config: &Config, state: &mut State, log_dir: &Path) {
-        reconcile_with_script_log_dirs(
-            config,
-            state,
-            None,
-            std::slice::from_ref(&log_dir.to_path_buf()),
-        );
-    }
-
-    #[test]
-    fn dropped_record_with_a_fresh_quit_reading_inside_the_completion_window_advances() {
-        // The reported case: dropped on EP01 at 139.994s, later quit EP01 97s
-        // before its end (completion window 180s).
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-        script_entry_at(
-            &log_dir,
-            "e1",
-            &series_path.join("ep01.mkv"),
-            Some(1551.551),
-            Some(1454.474),
-            "quit",
-            CUTOFF + 14 * 86_400,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(2));
-    }
-
-    #[test]
-    fn dropped_record_with_a_fresh_ten_minute_bookmark_resumes_there() {
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-        write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 600.0);
-        set_mtime(&log_dir.join("w1"), at(CUTOFF + 100));
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.position_seconds, 600.0);
-    }
-
-    #[test]
-    fn dropped_record_ignores_readings_at_or_before_updated_at_and_takes_the_next_second() {
-        // Boundary at the cutoff: strictly later counts, equal or earlier is
-        // a leftover from before the drop.
-        for (mtime_unix, reactivates) in [(CUTOFF - 1, false), (CUTOFF, false), (CUTOFF + 1, true)]
-        {
-            let dir = tempdir().unwrap();
-            let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-            script_entry_at(
-                &log_dir,
-                "e1",
-                &series_path.join("ep01.mkv"),
-                Some(1420.0),
-                Some(1415.0),
-                "eof",
-                mtime_unix,
-            );
-            let original = record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            );
-            let mut state = State {
-                series: vec![original.clone()],
-                mal_links: Vec::new(),
-            };
-
-            run_reconcile(&config, &mut state, &log_dir);
-
-            let record = &state.series[0];
-            if reactivates {
-                assert_eq!(record.status, Status::InProgress, "mtime {mtime_unix}");
-                assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-            } else {
-                assert_eq!(record, &original, "mtime {mtime_unix}");
+    impl Rd {
+        fn fields(self) -> (Option<f64>, Option<f64>, &'static str) {
+            match self {
+                Rd::Eof => (Some(1420.0), Some(1415.0), "eof"),
+                Rd::Quit(p) => (Some(2400.0), Some(p), "quit"),
+                Rd::NoDuration(p) => (None, Some(p), "quit"),
+                Rd::NearEnd => (Some(1420.0), Some(1400.0), "quit"),
             }
         }
     }
 
-    #[test]
-    fn dropped_record_ignores_a_stale_bookmark_on_a_later_episode() {
-        // A bookmark from before the drop on EP03 must not revive the series.
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 3);
-        write_entry(&log_dir, "w3", &series_path.join("ep03.mkv"), 500.0);
-        set_mtime(&log_dir.join("w3"), at(CUTOFF - 3600));
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Dropped,
-            "Monster/ep01.mkv",
-            139.994,
-            1,
-        );
-        let mut state = State {
-            series: vec![original.clone()],
-            mal_links: Vec::new(),
-        };
+    /// A stored record on `Monster`: status, relative path, position, episode.
+    type Stored = (Status, &'static str, f64, u32);
+    /// A planted reading: episode file, what was logged, entry mtime.
+    type Planted = (&'static str, Rd, u64);
+    type Row = (Status, String, f64, Option<u32>);
 
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0], original);
+    fn row(status: Status, relative: &str, position: f64, episode: u32) -> Row {
+        (status, relative.to_string(), position, Some(episode))
     }
 
-    #[test]
-    fn completed_record_rewatched_from_ep01_ignores_stale_eofs_on_later_episodes() {
-        // Finished long ago: EP02..EP05 `eof` entries linger. Finishing EP01
-        // now must land on EP02, not skip the stale entries to the end.
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 5);
-        for n in 2..=5 {
+    fn rows(state: &State) -> Vec<Row> {
+        state
+            .series
+            .iter()
+            .map(|r| {
+                (
+                    r.status,
+                    r.current_relative_path.clone(),
+                    r.position_seconds,
+                    r.episode_number,
+                )
+            })
+            .collect()
+    }
+
+    struct Lib {
+        _dir: TempDir,
+        root: PathBuf,
+        log_dir: PathBuf,
+        config: Config,
+        planted: usize,
+    }
+
+    impl Lib {
+        fn new(files: &[&str]) -> Lib {
+            let dir = tempdir().unwrap();
+            let root = dir.path().join("Anime");
+            for file in files {
+                touch(&root.join("Monster").join(file));
+            }
+            let config = default_config(&root);
+            let log_dir = dir.path().join("mpv-log");
+            Lib {
+                _dir: dir,
+                root,
+                log_dir,
+                config,
+                planted: 0,
+            }
+        }
+
+        fn plant(&mut self, file: &str, reading: Rd, mtime: u64) {
+            self.planted += 1;
             script_entry_at(
-                &log_dir,
-                &format!("old{n}"),
-                &series_path.join(format!("ep{n:02}.mkv")),
-                Some(1420.0),
-                Some(1415.0),
-                "eof",
-                CUTOFF - 86_400,
+                &self.log_dir,
+                &format!("e{}", self.planted),
+                &self.root.join("Monster").join(file),
+                reading.fields(),
+                mtime,
             );
         }
-        script_entry_at(
-            &log_dir,
-            "new1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 86_400,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Completed,
-                "Monster/ep05.mkv",
-                1400.0,
-                5,
-            )],
-            mal_links: Vec::new(),
-        };
 
-        run_reconcile(&config, &mut state, &log_dir);
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-        assert_eq!(record.episode_number, Some(2));
-    }
-
-    #[test]
-    fn completed_record_with_only_stale_eofs_is_left_untouched() {
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 3);
-        for n in 1..=3 {
-            script_entry_at(
-                &log_dir,
-                &format!("old{n}"),
-                &series_path.join(format!("ep{n:02}.mkv")),
-                Some(1420.0),
-                Some(1415.0),
-                "eof",
-                CUTOFF - 86_400,
-            );
+        fn stored(&self, (status, relative, position, episode): Stored) -> SeriesRecord {
+            record_at(&self.root, "Monster", status, relative, position, episode)
         }
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Completed,
-            "Monster/ep03.mkv",
-            1400.0,
-            3,
-        );
+
+        fn reconcile(&self, state: &mut State) {
+            run_reconcile(&self.config, state, &self.log_dir);
+        }
+    }
+
+    /// One reconcile over `files` with `reads` planted and `stored` on disk
+    /// beforehand. Returns the records before and the state after.
+    fn run(
+        files: &[&str],
+        reads: &[Planted],
+        stored: Option<Stored>,
+    ) -> (Vec<SeriesRecord>, State) {
+        let mut lib = Lib::new(files);
+        for &(file, reading, mtime) in reads {
+            lib.plant(file, reading, mtime);
+        }
+        let before: Vec<SeriesRecord> = stored.map(|s| lib.stored(s)).into_iter().collect();
         let mut state = State {
-            series: vec![original.clone()],
+            series: before.clone(),
             mal_links: Vec::new(),
         };
+        lib.reconcile(&mut state);
+        (before, state)
+    }
 
-        run_reconcile(&config, &mut state, &log_dir);
+    const ALL_STATUSES: [Status; 4] = [
+        Status::InProgress,
+        Status::Paused,
+        Status::Dropped,
+        Status::Completed,
+    ];
+    const ON_EP1: Stored = (Status::InProgress, "Monster/ep01.mkv", 900.0, 1);
+    const TWO: [&str; 2] = ["ep01.mkv", "ep02.mkv"];
+    const THREE: [&str; 3] = ["ep01.mkv", "ep02.mkv", "ep03.mkv"];
 
-        assert_eq!(state.series[0], original);
+    // --- reading classification ---
+
+    fn reading(duration: Option<f64>, position: Option<f64>, reason: &str) -> ScriptLogEntry {
+        ScriptLogEntry {
+            source_path: PathBuf::from("/Anime/Show/ep01.mkv"),
+            duration,
+            position,
+            reason: reason.to_string(),
+            title: None,
+            mtime: SystemTime::UNIX_EPOCH,
+        }
     }
 
     #[test]
-    fn dropped_single_episode_series_with_a_fresh_eof_becomes_completed() {
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 1);
-        script_entry_at(
-            &log_dir,
-            "e1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 1,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        let record = state.find(&root.to_string_lossy(), "Monster").unwrap();
-        assert_eq!(record.status, Status::Completed);
-        assert_eq!(record.current_relative_path, "Monster/ep01.mkv");
-        assert_eq!(record.episode_number, Some(1));
-    }
-
-    #[test]
-    fn eof_reading_outcome_by_status_and_freshness() {
-        // Exhaustive over `Status`: a fresh `eof` on the tracked EP01 always
-        // advances to EP02. A stale one only matters to records that have no
-        // freshness cutoff.
-        let statuses = [
-            Status::InProgress,
-            Status::Paused,
-            Status::Dropped,
-            Status::Completed,
+    #[allow(clippy::type_complexity)]
+    fn classify_entry_follows_position_then_completion_window() {
+        use PlaybackAction::{Completed, Resume};
+        // resume_seconds 120, completion_remaining_seconds 60.
+        let cases: &[(Option<f64>, Option<f64>, &str, Option<PlaybackAction>)] = &[
+            // eof always finishes, whatever the position or duration.
+            (None, None, "eof", Some(Completed)),
+            (Some(1000.0), Some(5.0), "eof", Some(Completed)),
+            // Below, at and above resume_seconds; no position is no signal.
+            (None, Some(119.0), "quit", None),
+            (None, Some(120.0), "quit", Some(Resume(120.0))),
+            (None, None, "quit", None),
+            // No duration: position alone never completes.
+            (None, Some(5000.0), "quit", Some(Resume(5000.0))),
+            // Remaining above, at and below the window.
+            (Some(1000.0), Some(939.0), "quit", Some(Resume(939.0))),
+            (Some(1000.0), Some(940.0), "quit", Some(Completed)),
+            (Some(1000.0), Some(941.0), "quit", Some(Completed)),
+            // A short file: the position check wins over the window.
+            (Some(100.0), Some(50.0), "quit", None),
         ];
-        for status in statuses {
-            let stale_is_inert = match status {
-                Status::Dropped | Status::Completed => true,
-                Status::InProgress | Status::Paused => false,
-            };
-            for fresh in [true, false] {
-                let dir = tempdir().unwrap();
-                let (root, series_path, config, log_dir) = monster_library(dir.path(), 3);
-                script_entry_at(
-                    &log_dir,
-                    "e1",
-                    &series_path.join("ep01.mkv"),
-                    Some(1420.0),
-                    Some(1415.0),
-                    "eof",
-                    if fresh { CUTOFF + 60 } else { CUTOFF - 60 },
-                );
-                let original = record_at(&root, "Monster", status, "Monster/ep01.mkv", 300.0, 1);
-                let mut state = State {
-                    series: vec![original.clone()],
-                    mal_links: Vec::new(),
-                };
+        for &(duration, position, reason, expected) in cases {
+            assert_eq!(
+                classify_entry(&reading(duration, position, reason), 120, 60),
+                expected,
+                "{duration:?} {position:?} {reason}"
+            );
+        }
+        // Every non-eof reason classifies the same way.
+        for reason in ["quit", "stop", "error", "unknown"] {
+            assert_eq!(
+                classify_entry(&reading(Some(1000.0), Some(940.0), reason), 120, 60),
+                Some(Completed),
+                "{reason}"
+            );
+        }
+    }
 
-                run_reconcile(&config, &mut state, &log_dir);
+    // --- readings that move nothing ---
 
-                let record = &state.series[0];
-                if !fresh && stale_is_inert {
-                    assert_eq!(record, &original, "{status:?} stale");
-                } else {
-                    assert_eq!(
-                        record.status,
-                        Status::InProgress,
-                        "{status:?} fresh={fresh}"
-                    );
-                    assert_eq!(record.current_relative_path, "Monster/ep02.mkv");
-                    assert_eq!(record.position_seconds, 0.0);
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn readings_that_prove_nothing_leave_state_untouched() {
+        let cases: &[(&str, &[&str], &[Planted], Option<Stored>)] = &[
+            (
+                "below resume_seconds, no record",
+                &TWO,
+                &[("ep01.mkv", Rd::NoDuration(119.0), FRESH)],
+                None,
+            ),
+            (
+                "noise over a real position",
+                &TWO,
+                &[("ep01.mkv", Rd::NoDuration(45.0), FRESH)],
+                Some(ON_EP1),
+            ),
+            ("no entries, no record", &TWO, &[], None),
+            ("no entries, record", &TWO, &[], Some(ON_EP1)),
+            (
+                "noise on the next episode does not corroborate",
+                &TWO,
+                &[("ep02.mkv", Rd::NoDuration(60.0), FRESH)],
+                Some(ON_EP1),
+            ),
+            ("series folder gone", &[], &[], Some(ON_EP1)),
+        ];
+        for &(label, files, reads, stored) in cases {
+            let (before, state) = run(files, reads, stored);
+            assert_eq!(state.series, before, "{label}");
+        }
+    }
+
+    #[test]
+    fn a_reading_at_resume_seconds_creates_a_record_and_rerunning_changes_nothing() {
+        let mut lib = Lib::new(&TWO);
+        lib.plant("ep02.mkv", Rd::NoDuration(120.0), FRESH);
+        let mut state = State::default();
+
+        lib.reconcile(&mut state);
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::InProgress, "Monster/ep02.mkv", 120.0, 2)]
+        );
+
+        state.series[0].updated_at = 1;
+        let after_first = state.series.clone();
+        lib.reconcile(&mut state);
+        assert_eq!(state.series, after_first);
+    }
+
+    // --- the forward scan ---
+
+    #[test]
+    fn the_scan_lands_on_the_furthest_real_reading_and_reactivates_a_paused_record() {
+        let cases: &[(&[Planted], Row)] = &[
+            // No entry for ep01 or ep02: one pass reaches ep03.
+            (
+                &[("ep03.mkv", Rd::Quit(300.0), FRESH)],
+                row(Status::InProgress, "Monster/ep03.mkv", 300.0, 3),
+            ),
+            // The next episode's own position, never 0.
+            (
+                &[("ep02.mkv", Rd::NoDuration(700.0), FRESH)],
+                row(Status::InProgress, "Monster/ep02.mkv", 700.0, 2),
+            ),
+            // A finished ep02 does not hide the real position on ep03.
+            (
+                &[
+                    ("ep02.mkv", Rd::Eof, FRESH),
+                    ("ep03.mkv", Rd::Quit(300.0), FRESH),
+                ],
+                row(Status::InProgress, "Monster/ep03.mkv", 300.0, 3),
+            ),
+        ];
+        for status in [Status::InProgress, Status::Paused] {
+            for (reads, expected) in cases {
+                let stored = Some((status, "Monster/ep01.mkv", 1100.0, 1));
+                let (_, state) = run(&THREE, reads, stored);
+                assert_eq!(rows(&state), vec![expected.clone()], "{status:?}");
+            }
+        }
+    }
+
+    // --- the completion walk ---
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn a_finished_episode_moves_the_cursor_on_or_completes_the_series() {
+        let eof = |file| (file, Rd::Eof, FRESH);
+        let five = ["ep01.mkv", "ep02.mkv", "ep03.mkv", "ep04.mkv", "ep05.mkv"];
+        let cases: Vec<(&str, &[&str], Vec<Planted>, Option<Stored>, Row)> = vec![
+            (
+                "single episode, never tracked",
+                &["ep01.mkv"],
+                vec![eof("ep01.mkv")],
+                None,
+                row(Status::Completed, "Monster/ep01.mkv", 0.0, 1),
+            ),
+            (
+                "single episode finished inside the window",
+                &["ep01.mkv"],
+                vec![("ep01.mkv", Rd::NearEnd, FRESH)],
+                None,
+                row(Status::Completed, "Monster/ep01.mkv", 0.0, 1),
+            ),
+            (
+                "non-last episode, never tracked",
+                &THREE,
+                vec![eof("ep01.mkv")],
+                None,
+                row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2),
+            ),
+            (
+                "two finished in a row, never tracked",
+                &THREE,
+                vec![eof("ep01.mkv"), eof("ep02.mkv")],
+                None,
+                row(Status::InProgress, "Monster/ep03.mkv", 0.0, 3),
+            ),
+            (
+                "every episode finished, never tracked",
+                &THREE,
+                vec![eof("ep01.mkv"), eof("ep02.mkv"), eof("ep03.mkv")],
+                None,
+                row(Status::Completed, "Monster/ep01.mkv", 0.0, 3),
+            ),
+            (
+                "tracked non-last episode",
+                &THREE,
+                vec![eof("ep01.mkv")],
+                Some((Status::InProgress, "Monster/ep01.mkv", 1100.0, 1)),
+                row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2),
+            ),
+            (
+                "tracked last episode keeps its path and position",
+                &TWO,
+                vec![eof("ep02.mkv")],
+                Some((Status::InProgress, "Monster/ep02.mkv", 900.0, 2)),
+                row(Status::Completed, "Monster/ep02.mkv", 900.0, 2),
+            ),
+            (
+                "a long chain lands on the true final episode number",
+                &five,
+                vec![
+                    eof("ep02.mkv"),
+                    eof("ep03.mkv"),
+                    eof("ep04.mkv"),
+                    eof("ep05.mkv"),
+                ],
+                Some((Status::InProgress, "Monster/ep02.mkv", 1200.0, 2)),
+                row(Status::Completed, "Monster/ep02.mkv", 1200.0, 5),
+            ),
+        ];
+        for (label, files, reads, stored, expected) in cases {
+            let (_, state) = run(files, &reads, stored);
+            assert_eq!(rows(&state), vec![expected], "{label}");
+        }
+    }
+
+    #[test]
+    fn a_finish_supersedes_an_earlier_resume_only_when_newer_and_on_a_later_episode() {
+        let resume = ("ep01.mkv", Rd::NoDuration(300.0), 100);
+        let cases: &[(&str, &[&str], u64, Row)] = &[
+            (
+                "newer finish of the last episode completes",
+                &TWO,
+                160,
+                row(Status::Completed, "Monster/ep01.mkv", 300.0, 2),
+            ),
+            (
+                "newer finish of a middle episode advances past it",
+                &THREE,
+                160,
+                row(Status::InProgress, "Monster/ep03.mkv", 0.0, 3),
+            ),
+            (
+                "an equal mtime loses to the resume",
+                &TWO,
+                100,
+                row(Status::InProgress, "Monster/ep01.mkv", 300.0, 1),
+            ),
+            (
+                "an older finish loses to the resume",
+                &TWO,
+                40,
+                row(Status::InProgress, "Monster/ep01.mkv", 300.0, 1),
+            ),
+        ];
+        for &(label, files, finished_at, ref expected) in cases {
+            // The resume is reconciled first; the finish shows up afterwards.
+            let mut lib = Lib::new(files);
+            let mut state = State::default();
+            lib.plant(resume.0, resume.1, resume.2);
+            lib.reconcile(&mut state);
+            lib.plant("ep02.mkv", Rd::Eof, finished_at);
+            lib.reconcile(&mut state);
+            assert_eq!(rows(&state), vec![expected.clone()], "{label}");
+        }
+    }
+
+    // --- records the user dropped, completed or paused ---
+
+    #[test]
+    fn each_status_reacts_to_a_reading_by_kind_and_freshness() {
+        #[derive(Clone, Copy)]
+        enum Kind {
+            Same,
+            Moved,
+            Done,
+        }
+        for status in ALL_STATUSES {
+            for (kind, rd) in [
+                (Kind::Same, Rd::NoDuration(300.0)),
+                (Kind::Moved, Rd::NoDuration(900.0)),
+                (Kind::Done, Rd::Eof),
+            ] {
+                // At the cutoff, a second after it, and dated in the future.
+                for mtime in [STALE, CUTOFF, CUTOFF + 1, CUTOFF + 14 * 86_400] {
+                    let stored = Some((status, "Monster/ep01.mkv", 300.0, 1));
+                    let (before, state) = run(&THREE, &[("ep01.mkv", rd, mtime)], stored);
+
+                    let sees_it = match status {
+                        Status::InProgress | Status::Paused => true,
+                        Status::Dropped | Status::Completed => mtime > CUTOFF,
+                    };
+                    let label = format!("{status:?} {mtime}");
+                    match (sees_it, kind) {
+                        (false, _) => assert_eq!(state.series, before, "{label}"),
+                        // An active record already sits there: nothing changed.
+                        (true, Kind::Same)
+                            if matches!(status, Status::InProgress | Status::Paused) =>
+                        {
+                            assert_eq!(state.series, before, "{label}");
+                        }
+                        (true, Kind::Same) => assert_eq!(
+                            rows(&state),
+                            vec![row(Status::InProgress, "Monster/ep01.mkv", 300.0, 1)],
+                            "{label}"
+                        ),
+                        (true, Kind::Moved) => assert_eq!(
+                            rows(&state),
+                            vec![row(Status::InProgress, "Monster/ep01.mkv", 900.0, 1)],
+                            "{label}"
+                        ),
+                        (true, Kind::Done) => assert_eq!(
+                            rows(&state),
+                            vec![row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2)],
+                            "{label}"
+                        ),
+                    }
                 }
             }
         }
     }
 
     #[test]
-    fn dropped_record_under_a_nested_root_reacts_only_to_its_own_fresh_reading() {
-        // `Anime/Rewatch` is a root inside the root `Anime`; same series name
-        // lives under both, but only the inner copy was dropped.
+    fn a_dropped_or_completed_record_sees_only_readings_newer_than_itself() {
+        let dropped = Some((Status::Dropped, "Monster/ep01.mkv", 139.994, 1));
+        // A stale bookmark on a later episode does not revive it.
+        let (before, state) = run(&THREE, &[("ep03.mkv", Rd::Quit(500.0), STALE)], dropped);
+        assert_eq!(state.series, before);
+
+        // Rewatching a finished series from ep01 ignores the old finishes.
+        let five = ["ep01.mkv", "ep02.mkv", "ep03.mkv", "ep04.mkv", "ep05.mkv"];
+        let mut reads: Vec<Planted> = ["ep02.mkv", "ep03.mkv", "ep04.mkv", "ep05.mkv"]
+            .into_iter()
+            .map(|file| (file, Rd::Eof, CUTOFF - 86_400))
+            .collect();
+        reads.push(("ep01.mkv", Rd::Eof, CUTOFF + 86_400));
+        let completed = Some((Status::Completed, "Monster/ep05.mkv", 1400.0, 5));
+        let (_, state) = run(&five, &reads, completed);
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2)]
+        );
+
+        // A finished lone episode completes the dropped series.
+        let (_, state) = run(&["ep01.mkv"], &[("ep01.mkv", Rd::Eof, FRESH)], dropped);
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::Completed, "Monster/ep01.mkv", 139.994, 1)]
+        );
+    }
+
+    #[test]
+    fn a_reading_on_a_dropped_record_counts_as_a_finish_only_with_a_duration_or_eof() {
+        let dropped = Some((Status::Dropped, "Monster/ep01.mkv", 139.994, 1));
+        let (_, state) = run(&TWO, &[("ep01.mkv", Rd::NearEnd, FRESH)], dropped);
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2)]
+        );
+        // Same position, duration unknown: only a resume.
+        let (_, state) = run(
+            &TWO,
+            &[("ep01.mkv", Rd::NoDuration(1454.0), FRESH)],
+            dropped,
+        );
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::InProgress, "Monster/ep01.mkv", 1454.0, 1)]
+        );
+    }
+
+    #[test]
+    fn a_fresh_reading_on_an_excluded_episode_changes_nothing() {
+        let mut lib = Lib::new(&TWO);
+        lib.config.exclusions.push(Exclusion {
+            root: lib.root.to_string_lossy().into_owned(),
+            path: "Monster/ep02.mkv".to_string(),
+        });
+        lib.plant("ep02.mkv", Rd::Eof, FRESH);
+        let original = lib.stored((Status::Dropped, "Monster/ep01.mkv", 139.994, 1));
+        let mut state = State {
+            series: vec![original.clone()],
+            mal_links: Vec::new(),
+        };
+
+        lib.reconcile(&mut state);
+
+        assert_eq!(state.series, vec![original]);
+    }
+
+    // --- idle auto-pause ---
+
+    #[test]
+    fn idle_auto_pause_pauses_only_active_records_idle_for_the_whole_window() {
+        let now = 100 * 86_400;
+        for status in ALL_STATUSES {
+            for (days, idle) in [
+                (0, 99 * 86_400),
+                (30, 30 * 86_400 - 1),
+                (30, 30 * 86_400),
+                (30, 31 * 86_400),
+            ] {
+                let mut record =
+                    record_at(Path::new("/r"), "Monster", status, "Monster/a.mkv", 0.0, 1);
+                record.updated_at = now - idle;
+                let mut state = State {
+                    series: vec![record.clone()],
+                    mal_links: Vec::new(),
+                };
+
+                apply_idle_auto_pause(&mut state, days, now);
+
+                let pauses = status == Status::InProgress && days > 0 && idle >= days * 86_400;
+                let expected = if pauses {
+                    SeriesRecord {
+                        status: Status::Paused,
+                        updated_at: now,
+                        ..record
+                    }
+                } else {
+                    record
+                };
+                assert_eq!(
+                    state.series,
+                    vec![expected],
+                    "{status:?} {days}d idle {idle}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_record_reactivated_by_this_reconcile_is_not_idle_paused_in_it() {
+        let mut lib = Lib::new(&TWO);
+        lib.config.thresholds.auto_pause_days = 1;
+        lib.plant("ep01.mkv", Rd::Eof, FRESH);
+        let mut state = State {
+            series: vec![lib.stored((Status::Dropped, "Monster/ep01.mkv", 300.0, 1))],
+            mal_links: Vec::new(),
+        };
+
+        lib.reconcile(&mut state);
+
+        assert_eq!(
+            rows(&state),
+            vec![row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2)]
+        );
+    }
+
+    // --- every layout resolves to the same behavior ---
+
+    /// A tracked root and the series `Monster` in it, as laid out on disk.
+    /// `rels` are the two episodes in order; `logged` is how mpv names them.
+    struct Layout {
+        config: Config,
+        root: PathBuf,
+        rels: [&'static str; 2],
+        logged: [PathBuf; 2],
+        log_dir: PathBuf,
+    }
+
+    fn layouts(dir: &Path) -> Vec<(&'static str, Layout)> {
+        let mut out = Vec::new();
+        let mut add = |label: &'static str,
+                       base: PathBuf,
+                       root: PathBuf,
+                       rels: [&'static str; 2],
+                       logged_under: PathBuf| {
+            out.push((
+                label,
+                Layout {
+                    config: default_config(&root),
+                    logged: rels.map(|rel| logged_under.join(rel)),
+                    log_dir: base.join("mpv-log"),
+                    root,
+                    rels,
+                },
+            ));
+        };
+        let plain = ["Monster/ep01.mkv", "Monster/ep02.mkv"];
+
+        let base = dir.join("plain");
+        let root = base.join("Anime");
+        plain.iter().for_each(|rel| touch(&root.join(rel)));
+        add("plain", base, root.clone(), plain, root);
+
+        let base = dir.join("seasons");
+        let root = base.join("Anime");
+        let seasons = ["Monster/Season 1/ep01.mkv", "Monster/Season 2/ep01.mkv"];
+        seasons.iter().for_each(|rel| touch(&root.join(rel)));
+        add("seasons", base, root.clone(), seasons, root);
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            // The root itself is a symlink; mpv logs the real path.
+            let base = dir.join("link-root");
+            let real = base.join("real");
+            plain.iter().for_each(|rel| touch(&real.join(rel)));
+            let root = base.join("Anime");
+            symlink(&real, &root).unwrap();
+            add("symlinked root", base, root, plain, real);
+
+            // The series folder is a symlink to another disk.
+            let base = dir.join("link-series");
+            let root = base.join("Anime");
+            fs::create_dir_all(&root).unwrap();
+            let storage = base.join("storage/Monster");
+            ["Rel/ep01.mkv", "Rel/ep02.mkv"]
+                .iter()
+                .for_each(|rel| touch(&storage.join(rel)));
+            symlink(&storage, root.join("Monster")).unwrap();
+            let rels = ["Monster/Rel/ep01.mkv", "Monster/Rel/ep02.mkv"];
+            add("symlinked series folder", base, root.clone(), rels, root);
+
+            // A season folder inside a real series is a symlink.
+            let base = dir.join("link-season");
+            let root = base.join("tv");
+            fs::create_dir_all(root.join("Monster")).unwrap();
+            let storage = base.join("storage/Monster S02");
+            TWO.iter().for_each(|f| touch(&storage.join(f)));
+            symlink(&storage, root.join("Monster/Monster S02")).unwrap();
+            let rels = [
+                "Monster/Monster S02/ep01.mkv",
+                "Monster/Monster S02/ep02.mkv",
+            ];
+            add("symlinked season", base, root.clone(), rels, root);
+
+            // The episode files are symlinks.
+            let base = dir.join("link-files");
+            let root = base.join("tv");
+            fs::create_dir_all(root.join("Monster")).unwrap();
+            for f in TWO {
+                let target = base.join("storage").join(f);
+                touch(&target);
+                symlink(&target, root.join("Monster").join(f)).unwrap();
+            }
+            add("symlinked files", base, root.clone(), plain, root);
+        }
+        out
+    }
+
+    #[test]
+    fn every_layout_reacts_to_fresh_readings_and_ignores_stale_ones() {
+        let dir = tempdir().unwrap();
+        for (label, layout) in layouts(dir.path()) {
+            let dropped = record_at(
+                &layout.root,
+                "Monster",
+                Status::Dropped,
+                layout.rels[0],
+                139.994,
+                1,
+            );
+            let run_with = |kind: Rd, on: usize, mtime: u64, stored: Option<&SeriesRecord>| {
+                // A fresh log dir per run, so readings never leak across runs.
+                let log_dir = layout.log_dir.join(format!("{on}-{mtime}"));
+                let (duration, position, reason) = kind.fields();
+                script_entry_at(
+                    &log_dir,
+                    "e",
+                    &layout.logged[on],
+                    (duration, position, reason),
+                    mtime,
+                );
+                let mut state = State {
+                    series: stored.cloned().into_iter().collect(),
+                    mal_links: Vec::new(),
+                };
+                run_reconcile(&layout.config, &mut state, &log_dir);
+                state
+            };
+            let core = |state: &State| -> Vec<(Status, String, f64)> {
+                state
+                    .series
+                    .iter()
+                    .map(|r| {
+                        (
+                            r.status,
+                            r.current_relative_path.clone(),
+                            r.position_seconds,
+                        )
+                    })
+                    .collect()
+            };
+
+            let state = run_with(Rd::Eof, 0, FRESH, Some(&dropped));
+            assert_eq!(
+                core(&state),
+                vec![(Status::InProgress, layout.rels[1].to_string(), 0.0)],
+                "{label}: fresh eof advances"
+            );
+            let state = run_with(Rd::Quit(500.0), 1, FRESH, Some(&dropped));
+            assert_eq!(
+                core(&state),
+                vec![(Status::InProgress, layout.rels[1].to_string(), 500.0)],
+                "{label}: fresh quit resumes"
+            );
+            let state = run_with(Rd::Eof, 0, STALE, Some(&dropped));
+            assert_eq!(
+                state.series,
+                vec![dropped.clone()],
+                "{label}: stale eof ignored"
+            );
+            let state = run_with(Rd::Quit(500.0), 1, FRESH, None);
+            assert_eq!(
+                core(&state),
+                vec![(Status::InProgress, layout.rels[1].to_string(), 500.0)],
+                "{label}: never-tracked series is created"
+            );
+        }
+    }
+
+    #[test]
+    fn nested_roots_keep_the_same_named_series_apart() {
         let dir = tempdir().unwrap();
         let outer = dir.path().join("Anime");
         let inner = outer.join("Rewatch");
         for series in [outer.join("Monster"), inner.join("Monster")] {
-            touch(&series.join("ep01.mkv"));
-            touch(&series.join("ep02.mkv"));
+            TWO.iter().for_each(|f| touch(&series.join(f)));
         }
         let mut config = default_config(&outer);
         config
@@ -3069,16 +1481,12 @@ mod tests {
             .paths
             .push(inner.to_string_lossy().into_owned());
         let log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&log_dir).unwrap();
-        let log_dir = dir.path().join("mpv-log");
         script_entry_at(
             &log_dir,
             "e1",
             &inner.join("Monster/ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 60,
+            Rd::Eof.fields(),
+            FRESH,
         );
         let outer_record = record_at(
             &outer,
@@ -3106,320 +1514,48 @@ mod tests {
         run_reconcile(&config, &mut state, &log_dir);
 
         assert_eq!(state.series[0], outer_record);
-        assert_eq!(state.series[1].status, Status::InProgress);
-        assert_eq!(state.series[1].current_relative_path, "Monster/ep02.mkv");
-        assert_eq!(state.series[1].position_seconds, 0.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dropped_record_under_a_symlinked_root_reacts_to_a_fresh_reading_on_the_real_path() {
-        let dir = tempdir().unwrap();
-        let real = dir.path().join("real");
-        touch(&real.join("Monster/ep01.mkv"));
-        touch(&real.join("Monster/ep02.mkv"));
-        let link = dir.path().join("Anime");
-        std::os::unix::fs::symlink(&real, &link).unwrap();
-        let config = default_config(&link);
-        let log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&log_dir).unwrap();
-        let log_dir = dir.path().join("mpv-log");
-        script_entry_at(
-            &log_dir,
-            "e1",
-            &real.join("Monster/ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 60,
+        assert_eq!(
+            rows(&state)[1],
+            row(Status::InProgress, "Monster/ep02.mkv", 0.0, 2)
         );
-        let mut state = State {
-            series: vec![record_at(
-                &link,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].current_relative_path, "Monster/ep02.mkv");
     }
 
     #[test]
-    fn dropped_record_with_a_future_dated_reading_counts_it_as_fresh() {
-        // Pins current behavior: freshness is only "newer than `updated_at`",
-        // so a clock-skewed entry from the future reactivates the record.
+    fn a_stale_record_for_a_nested_root_as_its_parents_series_is_left_untouched() {
         let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-        script_entry_at(
-            &log_dir,
-            "e1",
-            &series_path.join("ep01.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 10 * 365 * 86_400,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].current_relative_path, "Monster/ep02.mkv");
-    }
-
-    #[test]
-    fn dropped_record_takes_the_fresher_entry_for_a_file_and_ignores_a_stale_one() {
-        // (first entry mtime, second entry mtime, expected position on EP01).
-        // Two entries for EP01: the first quit at 300s, the second at 600s of a long file.
-        let cases: [(u64, u64, Option<f64>); 4] = [
-            (CUTOFF + 10, CUTOFF + 20, Some(600.0)), // both fresh, second newer
-            (CUTOFF + 20, CUTOFF + 10, Some(300.0)), // both fresh, first newer
-            (CUTOFF - 20, CUTOFF + 10, Some(600.0)), // only the second is fresh
-            (CUTOFF - 10, CUTOFF - 20, None),        // both stale
-        ];
-        for (first_mtime, second_mtime, expected) in cases {
-            let dir = tempdir().unwrap();
-            let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-            write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 300.0);
-            set_mtime(&log_dir.join("w1"), at(first_mtime));
-            script_entry_at(
-                &log_dir,
-                "e1",
-                &series_path.join("ep01.mkv"),
-                Some(5000.0),
-                Some(600.0),
-                "quit",
-                second_mtime,
-            );
-            let original = record_at(
-                &root,
-                "Monster",
-                Status::Dropped,
-                "Monster/ep01.mkv",
-                139.994,
-                1,
-            );
-            let mut state = State {
-                series: vec![original.clone()],
-                mal_links: Vec::new(),
-            };
-
-            run_reconcile(&config, &mut state, &log_dir);
-
-            match expected {
-                Some(position) => {
-                    assert_eq!(
-                        state.series[0].status,
-                        Status::InProgress,
-                        "{first_mtime} {second_mtime}"
-                    );
-                    assert_eq!(
-                        state.series[0].position_seconds, position,
-                        "{first_mtime} {second_mtime}"
-                    );
-                }
-                None => assert_eq!(state.series[0], original, "{first_mtime} {second_mtime}"),
-            }
-        }
-    }
-
-    #[test]
-    fn fresh_script_reading_on_a_dropped_record_by_reason_and_duration() {
-        // Position 1454s. With a known 1551s duration the 97s remaining is
-        // inside the completion window for every reason; without one only
-        // `eof` is a finish.
-        let reasons = ["eof", "quit", "stop", "error", "unknown"];
-        for reason in reasons {
-            for duration in [Some(1551.0), None] {
-                let dir = tempdir().unwrap();
-                let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-                script_entry_at(
-                    &log_dir,
-                    "e1",
-                    &series_path.join("ep01.mkv"),
-                    duration,
-                    Some(1454.0),
-                    reason,
-                    CUTOFF + 60,
-                );
-                let mut state = State {
-                    series: vec![record_at(
-                        &root,
-                        "Monster",
-                        Status::Dropped,
-                        "Monster/ep01.mkv",
-                        139.994,
-                        1,
-                    )],
-                    mal_links: Vec::new(),
-                };
-
-                run_reconcile(&config, &mut state, &log_dir);
-
-                let record = &state.series[0];
-                let finished = reason == "eof" || duration.is_some();
-                let label = format!("{reason} {duration:?}");
-                assert_eq!(record.status, Status::InProgress, "{label}");
-                if finished {
-                    assert_eq!(record.current_relative_path, "Monster/ep02.mkv", "{label}");
-                    assert_eq!(record.position_seconds, 0.0, "{label}");
-                } else {
-                    assert_eq!(record.current_relative_path, "Monster/ep01.mkv", "{label}");
-                    assert_eq!(record.position_seconds, 1454.0, "{label}");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn paused_record_with_a_reading_older_than_it_and_equal_to_its_position_is_unchanged() {
-        // Paused has no freshness cutoff; the stored position protects it.
-        let dir = tempdir().unwrap();
-        let (root, series_path, config, log_dir) = monster_library(dir.path(), 2);
-        write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 300.0);
-        set_mtime(&log_dir.join("w1"), at(CUTOFF - 60));
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Paused,
-            "Monster/ep01.mkv",
-            300.0,
+        let anime = dir.path().join("Anime");
+        let rewatches = anime.join("Rewatches");
+        touch(&rewatches.join("Monster/ep01.mkv"));
+        let mut config = default_config(&anime);
+        config
+            .roots
+            .paths
+            .push(rewatches.to_string_lossy().into_owned());
+        let log_dir = dir.path().join("mpv-log");
+        write_entry(&log_dir, "e1", &rewatches.join("Monster/ep01.mkv"), 300.0);
+        let mut stale = record_at(
+            &anime,
+            "Rewatches",
+            Status::InProgress,
+            "Rewatches/Monster/ep01.mkv",
+            10.0,
             1,
         );
+        stale.updated_at = 5;
         let mut state = State {
-            series: vec![original.clone()],
+            series: vec![stale.clone()],
             mal_links: Vec::new(),
         };
 
         run_reconcile(&config, &mut state, &log_dir);
 
-        assert_eq!(state.series, vec![original]);
+        assert_eq!(state.series.len(), 2);
+        assert_eq!(state.series[0], stale);
+        assert_eq!(state.series[1].root, rewatches.to_string_lossy());
+        assert_eq!(state.series[1].name, "Monster");
     }
 
-    #[test]
-    fn reactivated_record_is_not_idle_paused_in_the_same_reconcile() {
-        // Ancient dropped record, fresh reading, `auto_pause_days = 1`:
-        // reactivation stamps `updated_at = now`, so the idle pass skips it.
-        let dir = tempdir().unwrap();
-        let (root, series_path, mut config, log_dir) = monster_library(dir.path(), 2);
-        config.thresholds.auto_pause_days = 1;
-        write_entry(&log_dir, "w1", &series_path.join("ep01.mkv"), 300.0);
-        let mut ancient = record_at(
-            &root,
-            "Monster",
-            Status::Dropped,
-            "Monster/ep01.mkv",
-            139.994,
-            1,
-        );
-        ancient.updated_at = 1;
-        let mut state = State {
-            series: vec![ancient],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].position_seconds, 300.0);
-    }
-
-    #[test]
-    fn dropped_record_walks_across_season_directories_on_a_fresh_eof() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let series_path = root.join("Monster");
-        for file in [
-            "Season 1/ep01.mkv",
-            "Season 1/ep02.mkv",
-            "Season 2/ep01.mkv",
-        ] {
-            touch(&series_path.join(file));
-        }
-        let config = default_config(&root);
-        let log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&log_dir).unwrap();
-        let log_dir = dir.path().join("mpv-log");
-        script_entry_at(
-            &log_dir,
-            "e2",
-            &series_path.join("Season 1/ep02.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 60,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &root,
-                "Monster",
-                Status::Completed,
-                "Monster/Season 2/ep01.mkv",
-                1400.0,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        let record = &state.series[0];
-        assert_eq!(record.status, Status::InProgress);
-        assert_eq!(record.current_relative_path, "Monster/Season 2/ep01.mkv");
-        assert_eq!(record.position_seconds, 0.0);
-    }
-
-    #[test]
-    fn dropped_record_ignores_a_fresh_reading_on_an_excluded_episode() {
-        let dir = tempdir().unwrap();
-        let (root, series_path, mut config, log_dir) = monster_library(dir.path(), 2);
-        config.exclusions.push(crate::config::Exclusion {
-            root: root.to_string_lossy().into_owned(),
-            path: "Monster/ep02.mkv".to_string(),
-        });
-        script_entry_at(
-            &log_dir,
-            "e2",
-            &series_path.join("ep02.mkv"),
-            Some(1420.0),
-            Some(1415.0),
-            "eof",
-            CUTOFF + 60,
-        );
-        let original = record_at(
-            &root,
-            "Monster",
-            Status::Dropped,
-            "Monster/ep01.mkv",
-            139.994,
-            1,
-        );
-        let mut state = State {
-            series: vec![original.clone()],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series, vec![original]);
-    }
+    // --- which root and series a file belongs to ---
 
     /// `(root, name)` as `classify_root_and_series` returns it.
     fn pair(root: &Path, name: &str) -> Option<(String, String)> {
@@ -3497,96 +1633,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn dropped_record_reacts_to_a_fresh_reading_through_a_symlinked_season_inside_a_real_series() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let tv = dir.path().join("tv");
-        fs::create_dir_all(tv.join("Lupin")).unwrap();
-        let s2 = dir.path().join("storage").join("Lupin S02");
-        touch(&s2.join("ep01.mkv"));
-        touch(&s2.join("ep02.mkv"));
-        symlink(&s2, tv.join("Lupin/Lupin S02")).unwrap();
-        let config = default_config(&tv);
-        let log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&log_dir).unwrap();
-        script_entry_at(
-            &log_dir,
-            "e1",
-            &tv.join("Lupin/Lupin S02/ep01.mkv"),
-            Some(2400.0),
-            Some(172.0),
-            "quit",
-            CUTOFF + 60,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &tv,
-                "Lupin",
-                Status::Dropped,
-                "Lupin/Lupin S02/ep02.mkv",
-                1967.0,
-                2,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(
-            state.series[0].current_relative_path,
-            "Lupin/Lupin S02/ep01.mkv"
-        );
-        assert_eq!(state.series[0].position_seconds, 172.0);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn dropped_record_reacts_to_a_fresh_reading_through_a_symlinked_episode_file() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let tv = dir.path().join("tv");
-        fs::create_dir_all(tv.join("Show")).unwrap();
-        let storage = dir.path().join("storage");
-        touch(&storage.join("ep01.mkv"));
-        touch(&storage.join("ep02.mkv"));
-        symlink(storage.join("ep01.mkv"), tv.join("Show/ep01.mkv")).unwrap();
-        symlink(storage.join("ep02.mkv"), tv.join("Show/ep02.mkv")).unwrap();
-        let config = default_config(&tv);
-        let log_dir = dir.path().join("mpv-log");
-        fs::create_dir_all(&log_dir).unwrap();
-        script_entry_at(
-            &log_dir,
-            "e2",
-            &tv.join("Show/ep02.mkv"),
-            Some(2400.0),
-            Some(500.0),
-            "quit",
-            CUTOFF + 60,
-        );
-        let mut state = State {
-            series: vec![record_at(
-                &tv,
-                "Show",
-                Status::Dropped,
-                "Show/ep01.mkv",
-                10.0,
-                1,
-            )],
-            mal_links: Vec::new(),
-        };
-
-        run_reconcile(&config, &mut state, &log_dir);
-
-        assert_eq!(state.series[0].status, Status::InProgress);
-        assert_eq!(state.series[0].current_relative_path, "Show/ep02.mkv");
-        assert_eq!(state.series[0].position_seconds, 500.0);
-    }
-
     #[test]
     fn classify_root_and_series_is_none_outside_every_root_and_matches_a_missing_root_by_prefix() {
         let dir = tempdir().unwrap();
@@ -3652,21 +1698,11 @@ mod tests {
         set_mtime(&path, mtime);
     }
 
-    fn quit_at(log_dir: &Path, title: &str, position: f64, mtime: SystemTime) {
-        write_stream(log_dir, title, Some(1400.0), Some(position), "quit", mtime);
-    }
-
     fn run_ani(config: &Config, state: &mut State, log_dir: &Path, history: &ani_cli::History) {
-        reconcile_with_inputs(
-            config,
-            state,
-            None,
-            std::slice::from_ref(&log_dir.to_path_buf()),
-            history,
-        );
+        reconcile_with_inputs(config, state, None, &[log_dir.to_path_buf()], history);
     }
 
-    /// The record with its volatile `updated_at` blanked, for whole-value comparison.
+    /// An ani-cli record with a whole-value `updated_at` of `updated_at`.
     fn ani_record(
         status: Status,
         title: &str,
@@ -3687,394 +1723,303 @@ mod tests {
         }
     }
 
-    /// `state.series` with every `updated_at` replaced by `stamp`.
-    fn stamped(state: &State, stamp: u64) -> Vec<SeriesRecord> {
-        state
-            .series
-            .iter()
-            .map(|r| SeriesRecord {
-                updated_at: stamp,
-                ..r.clone()
-            })
-            .collect()
+    /// `Blue Lock`, tracked through ani-cli, with its streams in one log dir.
+    struct Ani {
+        _dir: TempDir,
+        log: PathBuf,
+        history: ani_cli::History,
+        state: State,
     }
 
-    #[test]
-    fn ani_cli_resume_reading_creates_a_record_at_that_episode_and_position() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 9", 300.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 9, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_reading_below_resume_seconds_creates_nothing_at_the_boundary() {
-        for (position, creates) in [
-            (0.0, false),
-            (119.0, false),
-            (119.9, false),
-            (120.0, true),
-            (121.0, true),
-        ] {
+    impl Ani {
+        fn new() -> Ani {
             let dir = tempdir().unwrap();
             let log = dir.path().join("mpv-log");
-            quit_at(&log, "Blue Lock Episode 9", position, at(CUTOFF));
+            Ani {
+                _dir: dir,
+                log,
+                history: history_of(&["Blue Lock"]),
+                state: State::default(),
+            }
+        }
+
+        /// A quit at `position` of a 1400s episode.
+        fn quit(&self, episode: u32, position: f64, mtime: u64) {
+            let title = format!("Blue Lock Episode {episode}");
+            write_stream(
+                &self.log,
+                &title,
+                Some(1400.0),
+                Some(position),
+                "quit",
+                at(mtime),
+            );
+        }
+
+        fn eof(&self, episode: u32, mtime: u64) {
+            let title = format!("Blue Lock Episode {episode}");
+            write_stream(
+                &self.log,
+                &title,
+                Some(1400.0),
+                Some(1399.0),
+                "eof",
+                at(mtime),
+            );
+        }
+
+        fn total(&mut self, title: &str, total: Option<u32>) {
+            self.state.mal_links.push(crate::state::MalLink {
+                root: ani_cli::ROOT.to_string(),
+                name: title.to_string(),
+                mal_id: 7,
+                total_episodes: total,
+            });
+        }
+
+        /// Replaces the stored record, as if an earlier pass had left it so.
+        fn store(&mut self, status: Status, position: f64, episode: u32, updated_at: u64) {
+            self.state.series = vec![ani_record(
+                status,
+                "Blue Lock",
+                position,
+                episode,
+                updated_at,
+            )];
+        }
+
+        fn run(&mut self) {
+            run_ani(&ani_config(), &mut self.state, &self.log, &self.history);
+        }
+
+        /// The records with `updated_at` blanked, for whole-value comparison.
+        fn records(&self) -> Vec<SeriesRecord> {
+            self.state
+                .series
+                .iter()
+                .map(|r| SeriesRecord {
+                    updated_at: 0,
+                    ..r.clone()
+                })
+                .collect()
+        }
+    }
+
+    fn blue(status: Status, position: f64, episode: u32) -> Vec<SeriesRecord> {
+        vec![ani_record(status, "Blue Lock", position, episode, 0)]
+    }
+
+    #[test]
+    #[allow(clippy::type_complexity)]
+    fn ani_cli_readings_create_records_only_when_ani_cli_owns_the_title() {
+        // (title, duration, position, reason), history, enabled -> records.
+        type Stream = (&'static str, Option<f64>, Option<f64>, &'static str);
+        let quit = |title, position| -> Stream { (title, Some(1400.0), Some(position), "quit") };
+        let cases: Vec<(&str, Stream, &[&str], bool, Vec<SeriesRecord>)> = vec![
+            (
+                "resume",
+                quit("Blue Lock Episode 9", 300.0),
+                &["Blue Lock"],
+                true,
+                blue(Status::InProgress, 300.0, 9),
+            ),
+            (
+                "just below resume_seconds",
+                quit("Blue Lock Episode 9", 119.9),
+                &["Blue Lock"],
+                true,
+                vec![],
+            ),
+            (
+                "at resume_seconds",
+                quit("Blue Lock Episode 9", 120.0),
+                &["Blue Lock"],
+                true,
+                blue(Status::InProgress, 120.0, 9),
+            ),
+            (
+                "eof moves to the next episode at 0",
+                ("Blue Lock Episode 9", Some(1400.0), Some(1399.0), "eof"),
+                &["Blue Lock"],
+                true,
+                blue(Status::InProgress, 0.0, 10),
+            ),
+            (
+                "remaining equal to the window finishes",
+                quit("Blue Lock Episode 9", 1220.0),
+                &["Blue Lock"],
+                true,
+                blue(Status::InProgress, 0.0, 10),
+            ),
+            (
+                "one second outside the window resumes",
+                quit("Blue Lock Episode 9", 1219.0),
+                &["Blue Lock"],
+                true,
+                blue(Status::InProgress, 1219.0, 9),
+            ),
+            (
+                "a short stream is not completed by the window",
+                ("Blue Lock Episode 9", Some(60.0), Some(45.0), "quit"),
+                &["Blue Lock"],
+                true,
+                vec![],
+            ),
+            (
+                "title missing from history",
+                quit("Some Video Episode 3", 500.0),
+                &["Blue Lock"],
+                true,
+                vec![],
+            ),
+            (
+                "source not enabled",
+                quit("Blue Lock Episode 9", 300.0),
+                &["Blue Lock"],
+                false,
+                vec![],
+            ),
+            (
+                "fractional episode",
+                quit("Blue Lock Episode 12.5", 500.0),
+                &["Blue Lock"],
+                true,
+                vec![],
+            ),
+            (
+                "title listed twice in history",
+                quit("Twin Episode 2", 500.0),
+                &["Twin", "Twin"],
+                true,
+                vec![ani_record(Status::InProgress, "Twin", 500.0, 2, 0)],
+            ),
+        ];
+        for (label, (title, duration, position, reason), history, enabled, expected) in cases {
+            let dir = tempdir().unwrap();
+            let log = dir.path().join("mpv-log");
+            write_stream(&log, title, duration, position, reason, at(CUTOFF));
+            let config = if enabled {
+                ani_config()
+            } else {
+                Config::default()
+            };
             let mut state = State::default();
 
-            run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
+            run_ani(&config, &mut state, &log, &history_of(history));
 
-            assert_eq!(
-                state.series.len(),
-                usize::from(creates),
-                "position {position}"
-            );
+            for record in &mut state.series {
+                record.updated_at = 0;
+            }
+            assert_eq!(state.series, expected, "{label}");
         }
     }
 
     #[test]
-    fn ani_cli_eof_moves_the_cursor_to_the_next_episode_at_zero() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        write_stream(
-            &log,
-            "Blue Lock Episode 9",
-            Some(1400.0),
-            Some(1399.0),
-            "eof",
-            at(CUTOFF),
-        );
-        let mut state = State::default();
+    fn ani_cli_the_furthest_usable_episode_decides_and_gaps_do_not_block() {
+        let mut ani = Ani::new();
+        ani.quit(3, 300.0, CUTOFF);
+        ani.quit(5, 700.0, CUTOFF);
+        ani.quit(4, 200.0, CUTOFF);
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 700.0, 5));
 
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
+        let mut ani = Ani::new();
+        (1..=3).for_each(|ep| ani.eof(ep, CUTOFF));
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 0.0, 4));
 
+        let mut ani = Ani::new();
+        ani.quit(3, 300.0, CUTOFF);
+        ani.eof(7, CUTOFF);
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 0.0, 8));
+    }
+
+    #[test]
+    fn ani_cli_an_unchanged_reading_does_not_bump_updated_at() {
+        let mut ani = Ani::new();
+        ani.quit(9, 300.0, CUTOFF);
+        ani.run();
+        ani.state.series[0].updated_at = 5;
+        ani.run();
         assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 10, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_stop_within_the_completion_window_counts_as_finished() {
-        // Duration 1400: remaining 180 is completed, remaining 181 is a resume.
-        for (position, expected_episode, expected_position) in
-            [(1220.0, 10, 0.0), (1219.0, 9, 1219.0)]
-        {
-            let dir = tempdir().unwrap();
-            let log = dir.path().join("mpv-log");
-            quit_at(&log, "Blue Lock Episode 9", position, at(CUTOFF));
-            let mut state = State::default();
-
-            run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-            assert_eq!(
-                stamped(&state, 0),
-                vec![ani_record(
-                    Status::InProgress,
-                    "Blue Lock",
-                    expected_position,
-                    expected_episode,
-                    0
-                )],
-                "position {position}"
-            );
-        }
-    }
-
-    #[test]
-    fn ani_cli_short_stream_below_resume_seconds_is_not_completed_by_the_window() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        // 60s total, stopped at 45s: remaining 15s is inside the window, but
-        // the position check wins.
-        write_stream(
-            &log,
-            "Blue Lock Episode 9",
-            Some(60.0),
-            Some(45.0),
-            "quit",
-            at(CUTOFF),
-        );
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(state.series, Vec::new());
-    }
-
-    #[test]
-    fn ani_cli_reading_for_a_title_missing_from_history_creates_nothing() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Some Video Episode 3", 500.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(state.series, Vec::new());
-    }
-
-    #[test]
-    fn ani_cli_reading_creates_nothing_when_the_source_is_not_enabled() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 9", 300.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(
-            &Config::default(),
-            &mut state,
-            &log,
-            &history_of(&["Blue Lock"]),
-        );
-
-        assert_eq!(state.series, Vec::new());
-    }
-
-    #[test]
-    fn ani_cli_reading_for_a_fractional_episode_creates_nothing() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 12.5", 500.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(state.series, Vec::new());
-    }
-
-    #[test]
-    fn ani_cli_reading_for_a_title_listed_twice_in_history_is_tracked() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Twin Episode 2", 500.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(
-            &ani_config(),
-            &mut state,
-            &log,
-            &history_of(&["Twin", "Twin"]),
-        );
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Twin", 500.0, 2, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_unchanged_reading_does_not_bump_updated_at() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 9", 300.0, at(CUTOFF));
-        let history = history_of(&["Blue Lock"]);
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].updated_at = 5;
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            state.series,
+            ani.state.series,
             vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 9, 5)]
         );
     }
 
     #[test]
-    fn ani_cli_furthest_episode_with_a_usable_reading_wins() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 3", 300.0, at(CUTOFF));
-        quit_at(&log, "Blue Lock Episode 5", 700.0, at(CUTOFF));
-        quit_at(&log, "Blue Lock Episode 4", 200.0, at(CUTOFF));
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
+    fn ani_cli_an_absent_stream_leaves_the_record_alone_even_when_history_lost_it() {
+        let mut ani = Ani::new();
+        ani.store(Status::InProgress, 300.0, 5, 5);
+        ani.history = ani_cli::History::default();
+        ani.run();
         assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 700.0, 5, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_consecutive_finished_episodes_skip_to_the_one_after_the_last() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        for ep in 1..=3 {
-            write_stream(
-                &log,
-                &format!("Blue Lock Episode {ep}"),
-                Some(1400.0),
-                Some(1399.0),
-                "eof",
-                at(CUTOFF),
-            );
-        }
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 4, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_a_gap_before_a_finished_episode_does_not_block_the_advance() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        write_stream(
-            &log,
-            "Blue Lock Episode 7",
-            Some(1400.0),
-            Some(1399.0),
-            "eof",
-            at(CUTOFF),
-        );
-        let mut state = State::default();
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 8, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_active_record_ignores_readings_for_episodes_before_its_cursor() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].updated_at = 5;
-        quit_at(&log, "Blue Lock Episode 3", 900.0, at(CUTOFF + 1000));
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            state.series,
+            ani.state.series,
             vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 5, 5)]
         );
     }
 
     #[test]
-    fn ani_cli_each_status_reacts_to_a_reading_older_than_the_record_as_for_folders() {
-        for status in [
-            Status::InProgress,
-            Status::Paused,
-            Status::Completed,
-            Status::Dropped,
-        ] {
-            let dir = tempdir().unwrap();
-            let log = dir.path().join("mpv-log");
-            let history = history_of(&["Blue Lock"]);
-            quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF - 100));
-            let mut state = State::default();
-            run_ani(&ani_config(), &mut state, &log, &history);
-            state.series[0].status = status;
-            state.series[0].updated_at = CUTOFF;
-            // A different position for the same episode, still older than the record.
-            quit_at(&log, "Blue Lock Episode 5", 900.0, at(CUTOFF - 50));
-
-            run_ani(&ani_config(), &mut state, &log, &history);
-
-            let expected = match status {
-                // Active records take the reading and become InProgress.
-                Status::InProgress | Status::Paused => {
-                    ani_record(Status::InProgress, "Blue Lock", 900.0, 5, 0)
+    #[allow(clippy::type_complexity)]
+    fn ani_cli_each_status_reacts_to_a_reading_by_kind_and_freshness() {
+        // Stored: episode 5 at 300s, updated at CUTOFF.
+        for status in ALL_STATUSES {
+            let active = matches!(status, Status::InProgress | Status::Paused);
+            for mtime in [CUTOFF - 1, CUTOFF, CUTOFF + 1] {
+                let sees_it = active || mtime > CUTOFF;
+                // (reading, what an active record, and a record that sees it, becomes)
+                let cases: [(&str, Box<dyn Fn(&Ani)>, Vec<SeriesRecord>); 3] = [
+                    (
+                        "same episode, moved",
+                        Box::new(move |a| a.quit(5, 900.0, mtime)),
+                        blue(Status::InProgress, 900.0, 5),
+                    ),
+                    (
+                        "an earlier episode",
+                        Box::new(move |a| a.quit(2, 400.0, mtime)),
+                        // Only a dropped or completed record counts it as new watching.
+                        if active {
+                            blue(status, 300.0, 5)
+                        } else {
+                            blue(Status::InProgress, 400.0, 2)
+                        },
+                    ),
+                    (
+                        "same episode, finished",
+                        Box::new(move |a| a.eof(5, mtime)),
+                        blue(Status::InProgress, 0.0, 6),
+                    ),
+                ];
+                for (label, plant, reacts) in cases {
+                    let mut ani = Ani::new();
+                    ani.store(status, 300.0, 5, CUTOFF);
+                    plant(&ani);
+                    ani.run();
+                    let expected = if sees_it {
+                        reacts
+                    } else {
+                        blue(status, 300.0, 5)
+                    };
+                    assert_eq!(ani.records(), expected, "{status:?} {label} at {mtime}");
                 }
-                // Dropped and completed records ignore leftovers.
-                Status::Completed | Status::Dropped => ani_record(status, "Blue Lock", 300.0, 5, 0),
-            };
-            assert_eq!(stamped(&state, 0), vec![expected], "{status:?}");
-        }
-    }
-
-    #[test]
-    fn ani_cli_dropped_or_completed_record_reactivates_only_on_a_strictly_newer_reading() {
-        for status in [Status::Completed, Status::Dropped] {
-            for (mtime, reactivates) in [(CUTOFF - 1, false), (CUTOFF, false), (CUTOFF + 1, true)] {
-                let dir = tempdir().unwrap();
-                let log = dir.path().join("mpv-log");
-                let history = history_of(&["Blue Lock"]);
-                quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF - 100));
-                let mut state = State::default();
-                run_ani(&ani_config(), &mut state, &log, &history);
-                state.series[0].status = status;
-                state.series[0].updated_at = CUTOFF;
-                quit_at(&log, "Blue Lock Episode 2", 400.0, at(mtime));
-
-                run_ani(&ani_config(), &mut state, &log, &history);
-
-                let expected = if reactivates {
-                    ani_record(Status::InProgress, "Blue Lock", 400.0, 2, 0)
-                } else {
-                    ani_record(status, "Blue Lock", 300.0, 5, 0)
-                };
-                assert_eq!(stamped(&state, 0), vec![expected], "{status:?} at {mtime}");
             }
         }
     }
 
     #[test]
-    fn ani_cli_paused_record_advances_when_its_episode_is_finished() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].status = Status::Paused;
-        write_stream(
-            &log,
-            "Blue Lock Episode 5",
-            Some(1400.0),
-            Some(1399.0),
-            "eof",
-            at(CUTOFF + 10),
-        );
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 6, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_absence_of_readings_leaves_a_record_untouched_even_when_history_lost_it() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-        state.series[0].updated_at = 5;
-        fs::remove_dir_all(&log).unwrap();
-
-        run_ani(
-            &ani_config(),
-            &mut state,
-            &log,
-            &ani_cli::History::default(),
-        );
-
-        assert_eq!(
-            state.series,
-            vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 5, 5)]
-        );
+    fn ani_cli_active_record_updates_when_only_the_episode_or_only_the_position_changes() {
+        for (episode, position) in [(6, 300.0), (5, 900.0)] {
+            let mut ani = Ani::new();
+            ani.store(Status::InProgress, 300.0, 5, 5);
+            ani.quit(episode, position, CUTOFF + 10);
+            ani.run();
+            assert_eq!(
+                ani.records(),
+                blue(Status::InProgress, position, episode),
+                "episode {episode} position {position}"
+            );
+        }
     }
 
     #[test]
@@ -4086,7 +2031,14 @@ mod tests {
         touch(&root.join("Blue Lock").join("ep02.mkv"));
         let log = dir.path().join("mpv-log");
         write_entry(&log, "folder", &folder_ep, 500.0);
-        quit_at(&log, "Blue Lock Episode 9", 300.0, at(CUTOFF));
+        write_stream(
+            &log,
+            "Blue Lock Episode 9",
+            Some(1400.0),
+            Some(300.0),
+            "quit",
+            at(CUTOFF),
+        );
         let mut config = default_config(&root);
         config.ani_cli.enabled = true;
         let mut state = State::default();
@@ -4127,233 +2079,85 @@ mod tests {
 
     #[test]
     fn ani_cli_records_are_subject_to_idle_auto_pause() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF));
+        let mut ani = Ani::new();
+        ani.quit(5, 300.0, CUTOFF);
+        ani.run();
+        ani.state.series[0].updated_at = 1;
         let mut config = ani_config();
         config.thresholds.auto_pause_days = 1;
-        let mut state = State::default();
-        run_ani(&config, &mut state, &log, &history);
-        state.series[0].updated_at = 1;
-
-        run_ani(&config, &mut state, &log, &history);
-
-        assert_eq!(state.series[0].status, Status::Paused);
-    }
-
-    #[test]
-    fn ani_cli_active_record_updates_when_only_the_episode_or_only_the_position_changes() {
-        // (new episode, new position) against a record at episode 5, position 300.
-        for (episode, position) in [(6, 300.0), (5, 900.0)] {
-            let dir = tempdir().unwrap();
-            let log = dir.path().join("mpv-log");
-            let history = history_of(&["Blue Lock"]);
-            quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF));
-            let mut state = State::default();
-            run_ani(&ani_config(), &mut state, &log, &history);
-            state.series[0].updated_at = 5;
-            quit_at(
-                &log,
-                &format!("Blue Lock Episode {episode}"),
-                position,
-                at(CUTOFF + 10),
-            );
-
-            run_ani(&ani_config(), &mut state, &log, &history);
-
-            assert_eq!(
-                stamped(&state, 0),
-                vec![ani_record(
-                    Status::InProgress,
-                    "Blue Lock",
-                    position,
-                    episode,
-                    0
-                )],
-                "episode {episode} position {position}"
-            );
-        }
-    }
-
-    #[test]
-    fn ani_cli_dropped_record_reactivates_on_a_newer_reading_identical_to_the_stored_one() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF - 100));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].status = Status::Dropped;
-        state.series[0].updated_at = CUTOFF;
-        quit_at(&log, "Blue Lock Episode 5", 300.0, at(CUTOFF + 1));
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 5, 0)]
-        );
+        run_ani(&config, &mut ani.state, &ani.log, &ani.history);
+        assert_eq!(ani.state.series[0].status, Status::Paused);
     }
 
     // --- ani-cli: completion from MAL's total ---
 
-    fn with_total(state: &mut State, title: &str, total: Option<u32>) {
-        state.mal_links.push(crate::state::MalLink {
-            root: ani_cli::ROOT.to_string(),
-            name: title.to_string(),
-            mal_id: 7,
-            total_episodes: total,
-        });
-    }
-
-    fn finished(log: &Path, episode: u32, mtime: SystemTime) {
-        write_stream(
-            log,
-            &format!("Blue Lock Episode {episode}"),
-            Some(1400.0),
-            Some(1399.0),
-            "eof",
-            mtime,
-        );
-    }
-
     #[test]
-    fn ani_cli_finishing_the_final_episode_completes_only_at_exactly_the_total() {
-        // Total 12: below advances, equal completes, above never completes.
-        for (episode, status, expected_episode, expected_position) in [
-            (11, Status::InProgress, 12, 0.0),
-            (12, Status::Completed, 12, 0.0),
-            (13, Status::InProgress, 14, 0.0),
-        ] {
-            let dir = tempdir().unwrap();
-            let log = dir.path().join("mpv-log");
-            finished(&log, episode, at(CUTOFF));
-            let mut state = State::default();
-            with_total(&mut state, "Blue Lock", Some(12));
-
-            run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
+    fn ani_cli_finishing_an_episode_completes_only_at_exactly_a_known_total() {
+        // (total for this title, title the total belongs to, finished episode) -> record.
+        let cases: &[(Option<u32>, &str, u32, Status, u32)] = &[
+            (Some(12), "Blue Lock", 11, Status::InProgress, 12),
+            (Some(12), "Blue Lock", 12, Status::Completed, 12),
+            (Some(12), "Blue Lock", 13, Status::InProgress, 14),
+            // An unknown or zero total never completes.
+            (None, "Blue Lock", 12, Status::InProgress, 13),
+            (Some(0), "Blue Lock", 0, Status::InProgress, 1),
+            // Another show's total says nothing about this one.
+            (Some(12), "Chained Soldier", 12, Status::InProgress, 13),
+        ];
+        for &(total, title, episode, status, expected_episode) in cases {
+            let mut ani = Ani::new();
+            ani.eof(episode, CUTOFF);
+            ani.total(title, total);
+            ani.run();
             assert_eq!(
-                stamped(&state, 0),
-                vec![ani_record(
-                    status,
-                    "Blue Lock",
-                    expected_position,
-                    expected_episode,
-                    0
-                )],
-                "finished episode {episode}"
+                ani.records(),
+                blue(status, 0.0, expected_episode),
+                "{title} total {total:?} finished {episode}"
             );
         }
     }
 
     #[test]
-    fn ani_cli_finishing_the_last_episode_never_completes_when_the_total_is_unknown() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        finished(&log, 12, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", None);
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 13, 0)]
-        );
+    fn ani_cli_a_resume_on_the_final_episode_stays_in_progress_there() {
+        let mut ani = Ani::new();
+        ani.quit(12, 300.0, CUTOFF);
+        ani.total("Blue Lock", Some(12));
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 300.0, 12));
     }
 
     #[test]
-    fn ani_cli_a_zero_total_never_completes_even_for_a_finished_episode_zero() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        finished(&log, 0, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", Some(0));
+    fn ani_cli_a_total_learned_later_completes_a_cursor_already_past_the_last_episode() {
+        let mut ani = Ani::new();
+        ani.eof(12, CUTOFF);
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 0.0, 13));
 
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 1, 0)]
-        );
+        ani.total("Blue Lock", Some(12));
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::Completed, 0.0, 12));
     }
 
     #[test]
-    fn ani_cli_a_total_learned_after_the_cursor_passed_the_last_episode_completes_it() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        finished(&log, 12, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history);
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 13, 0)]
-        );
-
-        with_total(&mut state, "Blue Lock", Some(12));
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::Completed, "Blue Lock", 0.0, 12, 0)]
-        );
+    fn ani_cli_finishing_the_final_episode_completes_a_paused_record_keeping_its_position() {
+        let mut ani = Ani::new();
+        ani.total("Blue Lock", Some(12));
+        ani.store(Status::Paused, 300.0, 12, 5);
+        ani.eof(12, CUTOFF + 10);
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::Completed, 300.0, 12));
     }
 
     #[test]
-    fn ani_cli_a_final_episode_resume_reading_stays_in_progress_at_that_episode() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 12", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", Some(12));
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
+    fn ani_cli_a_completed_show_ignores_its_old_final_reading_and_reactivates_on_newer_playback() {
+        let mut ani = Ani::new();
+        ani.total("Blue Lock", Some(12));
+        ani.eof(12, CUTOFF);
+        ani.run();
+        ani.state.series[0].updated_at = CUTOFF + 100;
+        ani.run();
         assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 12, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_finishing_the_final_episode_completes_a_paused_record_and_keeps_its_position() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        quit_at(&log, "Blue Lock Episode 12", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", Some(12));
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].status = Status::Paused;
-        state.series[0].updated_at = 5;
-        finished(&log, 12, at(CUTOFF + 10));
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::Completed, "Blue Lock", 300.0, 12, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_a_completed_record_ignores_the_old_final_reading_and_is_not_bumped_again() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        finished(&log, 12, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", Some(12));
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].updated_at = CUTOFF + 100;
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            state.series,
+            ani.state.series,
             vec![ani_record(
                 Status::Completed,
                 "Blue Lock",
@@ -4362,174 +2166,53 @@ mod tests {
                 CUTOFF + 100
             )]
         );
-    }
 
-    #[test]
-    fn ani_cli_a_completed_show_reactivates_on_newer_playback_as_for_folders() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let history = history_of(&["Blue Lock"]);
-        finished(&log, 12, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Blue Lock", Some(12));
-        run_ani(&ani_config(), &mut state, &log, &history);
-        state.series[0].updated_at = CUTOFF + 100;
-        quit_at(&log, "Blue Lock Episode 3", 500.0, at(CUTOFF + 200));
-
-        run_ani(&ani_config(), &mut state, &log, &history);
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 500.0, 3, 0)]
-        );
-    }
-
-    #[test]
-    fn ani_cli_another_titles_total_does_not_complete_this_show() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        finished(&log, 12, at(CUTOFF));
-        let mut state = State::default();
-        with_total(&mut state, "Chained Soldier", Some(12));
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 13, 0)]
-        );
+        ani.quit(3, 500.0, CUTOFF + 200);
+        ani.run();
+        assert_eq!(ani.records(), blue(Status::InProgress, 500.0, 3));
     }
 
     // --- ani-cli: completion from ani-cli's own "Invalid episode!" ---
 
-    /// A show finished through ep `episode` with no MAL total: cursor one past it at 0.
-    fn finished_without_total(episode: u32) -> State {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        finished(&log, episode, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-        state
-    }
-
     #[test]
-    fn complete_ani_cli_show_after_a_finished_episode_keeps_the_last_finished_one() {
-        let mut state = finished_without_total(12);
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 13, 0)]
-        );
+    fn complete_ani_cli_show_completes_only_a_cursor_just_past_a_finished_episode() {
+        // (status, position, cursor episode, episode ani-cli rejected, title)
+        let cases: &[(Status, f64, u32, u32, &str, bool)] = &[
+            (Status::InProgress, 0.0, 13, 13, "Blue Lock", true),
+            (Status::Paused, 0.0, 13, 13, "Blue Lock", true),
+            (Status::Completed, 0.0, 13, 13, "Blue Lock", false),
+            (Status::Dropped, 0.0, 13, 13, "Blue Lock", false),
+            // Mid-episode, another episode, another show, or no finished episode.
+            (Status::InProgress, 300.0, 13, 13, "Blue Lock", false),
+            (Status::InProgress, 0.0, 13, 12, "Blue Lock", false),
+            (Status::InProgress, 0.0, 13, 14, "Blue Lock", false),
+            (Status::InProgress, 0.0, 13, 13, "Other Show", false),
+            (Status::InProgress, 0.0, 0, 0, "Blue Lock", false),
+        ];
+        for &(status, position, cursor, rejected, title, completes) in cases {
+            let original = ani_record(status, "Blue Lock", position, cursor, 0);
+            let mut state = State {
+                series: vec![original.clone()],
+                mal_links: Vec::new(),
+            };
 
-        let changed = complete_ani_cli_show(&mut state, "Blue Lock", 13);
+            let changed = complete_ani_cli_show(&mut state, title, rejected);
 
-        assert!(changed);
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::Completed, "Blue Lock", 0.0, 12, 0)]
-        );
-        assert!(state.series[0].updated_at >= now_unix() - 5);
-    }
-
-    #[test]
-    fn complete_ani_cli_show_is_idempotent() {
-        let mut state = finished_without_total(12);
-        assert!(complete_ani_cli_show(&mut state, "Blue Lock", 13));
-        let after_first = state.series.clone();
-
-        assert!(!complete_ani_cli_show(&mut state, "Blue Lock", 13));
-
-        assert_eq!(state.series, after_first);
-    }
-
-    #[test]
-    fn complete_ani_cli_show_leaves_a_mid_episode_position_alone() {
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        quit_at(&log, "Blue Lock Episode 13", 300.0, at(CUTOFF));
-        let mut state = State::default();
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-        let before = state.series.clone();
-
-        assert!(!complete_ani_cli_show(&mut state, "Blue Lock", 13));
-
-        assert_eq!(state.series, before);
-    }
-
-    #[test]
-    fn complete_ani_cli_show_ignores_a_different_episode_title_or_missing_record() {
-        let mut state = finished_without_total(12);
-        let before = state.series.clone();
-
-        assert!(!complete_ani_cli_show(&mut state, "Blue Lock", 12));
-        assert!(!complete_ani_cli_show(&mut state, "Blue Lock", 14));
-        assert!(!complete_ani_cli_show(&mut state, "Other Show", 13));
+            let label = format!("{status:?} {position} {cursor} {rejected} {title}");
+            assert_eq!(changed, completes, "{label}");
+            if completes {
+                // The record keeps the last finished episode.
+                assert_eq!(state.series[0].status, Status::Completed, "{label}");
+                assert_eq!(state.series[0].episode_number, Some(cursor - 1), "{label}");
+                assert!(state.series[0].updated_at >= now_unix() - 5, "{label}");
+            } else {
+                assert_eq!(state.series, vec![original], "{label}");
+            }
+        }
         assert!(!complete_ani_cli_show(
             &mut State::default(),
             "Blue Lock",
             13
         ));
-
-        assert_eq!(state.series, before);
-    }
-
-    #[test]
-    fn complete_ani_cli_show_at_episode_zero_has_no_finished_episode_to_keep() {
-        let mut state = State::default();
-        state
-            .series
-            .push(ani_record(Status::InProgress, "Blue Lock", 0.0, 0, 0));
-
-        assert!(!complete_ani_cli_show(&mut state, "Blue Lock", 0));
-
-        assert_eq!(
-            state.series,
-            vec![ani_record(Status::InProgress, "Blue Lock", 0.0, 0, 0)]
-        );
-    }
-
-    #[test]
-    fn complete_ani_cli_show_per_status_completes_active_and_paused_only() {
-        for status in [
-            Status::InProgress,
-            Status::Paused,
-            Status::Completed,
-            Status::Dropped,
-        ] {
-            let expected = match status {
-                Status::InProgress | Status::Paused => Status::Completed,
-                Status::Completed => Status::Completed,
-                Status::Dropped => Status::Dropped,
-            };
-            let mut state = State::default();
-            state
-                .series
-                .push(ani_record(status, "Blue Lock", 0.0, 13, 0));
-
-            let changed = complete_ani_cli_show(&mut state, "Blue Lock", 13);
-
-            assert_eq!(
-                changed,
-                matches!(status, Status::InProgress | Status::Paused),
-                "{status:?}"
-            );
-            assert_eq!(state.series[0].status, expected, "{status:?}");
-        }
-    }
-
-    #[test]
-    fn ani_cli_show_completed_by_ani_cli_comes_back_on_a_newer_reading() {
-        let mut state = finished_without_total(12);
-        assert!(complete_ani_cli_show(&mut state, "Blue Lock", 13));
-        let dir = tempdir().unwrap();
-        let log = dir.path().join("mpv-log");
-        let newer = SystemTime::now() + Duration::from_secs(86_400);
-        quit_at(&log, "Blue Lock Episode 13", 300.0, newer);
-
-        run_ani(&ani_config(), &mut state, &log, &history_of(&["Blue Lock"]));
-
-        assert_eq!(
-            stamped(&state, 0),
-            vec![ani_record(Status::InProgress, "Blue Lock", 300.0, 13, 0)]
-        );
     }
 }

@@ -58,45 +58,47 @@ Not a player, library manager, or MAL replacement. Maintenance mode: fixes, smal
 - Output symbols: `✓` ok, `⚠` needs attention, `✗` failed. One line per item; show changes and required actions, not unchanged items.
 
 ## Testing rules
-Every test guards a named invariant. Rules are checkable, not taste.
+Few tests you can trust beat many you can't. A failing test must mean something, and a passing suite must mean the invariants hold.
 
 **Writing**
+- One test per behavior, not per scenario. Several cases of one rule are rows of one table-driven test over a small harness (a fixture builder plus a compact case spec), never copy-pasted functions with their own setup.
+- A bug fix adds a row to the table that owns that behavior, with a one-line comment naming the bug. Write it first and confirm it fails on the unfixed code. A new function is added only when no table fits.
+- Before adding a test, find the existing test of that behavior. If a case is already covered, don't add it. If a test only re-checks a rule another test owns, delete it.
+- Test at the lowest level where the rule lives (pure function, then module, then binary). Don't re-test one rule through every caller.
 - Expected values are hand-written from the spec. Never compute them by calling the code under test or re-implementing it in the test.
-- Bug fix: write the failing test first, run it against the unfixed code, and confirm it fails before fixing.
-- Behavior change: update or delete every test that covered the old behavior in the same change. A test must fail if the behavior is reverted.
-- Name: `{subject}_{scenario}_{expected}`, e.g. `series_walk_orders_season_dir_files_before_loose_ova`. Never `test_x` or `it_works`.
-- Assert whole values (`SeriesRecord`, classification enums, rendered lines), not single fields. `assert!(x.is_ok())` or `is_some()` alone is banned; unwrap or match and compare the payload.
-- Each non-trivial function gets a happy, an error, and an edge case. No test-count quotas.
-- Never infer a status from incidental fields (position, mtime). Tests build records through the real command or reconcile at least once, never only by hand-setting `status`.
-- Every predicate on a status or threshold is tested at each status and at 0, below, at and above the boundary, plus the excluded cases. Vary fields that must be irrelevant and assert the decision is unchanged. Status tables use an exhaustive `match` (no `_`).
-- Fixtures vary layout, not just values: for anything touching roots or series, include nested roots, a root that is also a child of another root, symlinked roots, and same-named sibling roots.
+- Behavior change: update or delete every test of the old behavior in the same change. A test must fail if the behavior is reverted.
+- Name: `{subject}_{scenario}_{expected}`. Never `test_x` or `it_works`.
+- Assert whole values (`SeriesRecord`, enums, rendered lines), not single fields. `is_ok()` or `is_some()` alone is banned.
+- Never infer a status from incidental fields (position, mtime). Build records through the real command or reconcile, not only by hand-setting `status`.
+- Status and threshold predicates: one table with an exhaustive `match` on status (no `_`), covering below, at and above the boundary. Don't repeat it per caller.
+- Layouts (nested roots, a root that is also a child of another root, symlinked roots, series folders, season folders and files, same-named sibling roots) are a list the behavior tests loop over once. Don't write a test per layout.
 - Unit tests stay inline (`#[cfg(test)] mod tests`). Integration tests go in `tests/`.
 
 **Isolation**
-- Filesystem work uses `tempfile` only. Never the real `$HOME`, real mpv, or the network.
+- Filesystem work uses `testutil::tempdir` only. Never the real `$HOME`, real mpv, or the network.
 - Never `std::env::set_var` in-process. Integration tests pass `HOME`/`XDG_*` to the child process.
 - No `sleep` as synchronization. Set mtimes explicitly with `File::set_modified`. Poll with a deadline only when waiting on a child process.
 - Compare collections order-independently or use `BTreeMap`. Never `HashMap` in assertions.
 - Live-network tests are `#[ignore = "reason"]`.
 
 **Real binary**
-- Anything that reads or writes `config.toml`, `state.toml` or `mpv-log` needs at least one test that runs the real binary (`env!("CARGO_BIN_EXE_tsuzuki")`) against a temp `HOME`/XDG.
+- Anything that reads or writes `config.toml`, `state.toml` or `mpv-log` has at least one test that runs the real binary (`env!("CARGO_BIN_EXE_tsuzuki")`) against a temp `HOME`/XDG. One per area, not per flag.
 
 **Invariants that must always have a test** (add one if missing)
 - Topology: a directory equal to a tracked root (canonical path) is never a series, at every site that decides series-ness (pickers, positional/`--root` resolution, pause/drop, sync, reconcile, exclude).
 - Ordering: directories before a level's loose files; numbered natural sort; exclusions applied before sort; symlink cycle terminates.
 - Script-log parsing: redirect entries skipped; malformed entries skipped without aborting; a missing or outdated mpv script reported by `doctor`.
-- mpv target: every `install` value; auto order (native, then Flatpak) for each combination present; pinned-but-missing errors, never falls back; `/snap/bin` mpv is not native. `tsuzuki`/`start` block on a missing target script and never spawn mpv; other commands stay silent; doctor checks and fixes only the target; logs merge regardless of target.
-- Thresholds: a position below `resume_seconds` never creates or overwrites state; `classify_entry()` position check wins over completion on short files; script `eof` is `Completed`; absence alone never moves state.
-- MAL: never write a lower episode; paused and dropped excluded; push count is the watched count (cursor − 1, or the cursor for `Completed`); only `Completed` marks a MAL entry finished; status moves forward only.
+- mpv target: every `install` value; auto order (native, then Flatpak); pinned-but-missing errors, never falls back; `/snap/bin` mpv is not native. `tsuzuki`/`start` block on a missing target script and never spawn mpv; other commands stay silent; doctor checks and fixes only the target; logs merge regardless of target.
+- Thresholds: a position below `resume_seconds` never creates or overwrites state; the position check wins over completion on short files; script `eof` is `Completed`; absence alone never moves state.
+- MAL: never write a lower episode; paused and dropped excluded; push count is the watched count (cursor - 1, or the cursor for `Completed`); only `Completed` marks a MAL entry finished; status moves forward only.
 - `exclude`/`pause`/`drop`: legal transitions only; no-record error; idempotent repeat; absolute exclude path rejected; `pause`/`drop` keep the stored position.
 - State: write is atomic (no partial file); unchanged script-log entries don't bump `updated_at`.
 
 **Verification**
-- Run `cargo test`, then `cargo mutants --in-diff <diff-of-change>`. Report surviving mutants and either add tests that kill them or say why each is equivalent. Don't claim "done" without that report.
-- Grep every site that decides the same concept as the change, and confirm each is tested against the Hard invariants.
-- After touching anything that reads the filesystem or the mpv-log, run `cargo test --release --test perf -- --ignored --nocapture` and compare with the same run on the previous commit. Report both numbers. A slowdown over about 20% needs a fix or an explicit reason.
-- A change that adds a layout (a new kind of symlink, nested roots, etc.) adds it to every fixture that can see it, unit, integration and `tests/perf.rs`, in the same change.
+- Gate: `cargo test`, `cargo fmt -p tsuzuki --check`, `cargo clippy -p tsuzuki --no-deps --all-targets -- -D warnings`.
+- Perf is mandatory. After touching anything that reads the filesystem or the mpv-log, run `cargo test --release --test perf -- --ignored --nocapture` and compare with the same run on the previous commit. Report both numbers. A slowdown over about 20% needs a fix or an explicit reason. A change that adds a layout adds it to `tests/perf.rs` too.
+- `cargo mutants --in-diff <diff>` is for changes to reconcile, state, sync or mpv resolution. Report survivors or say why they're equivalent. Skip it elsewhere. Run it before and after any test cleanup, and the surviving set must not grow.
+- Grep every site that decides the same concept as the change, and confirm each is covered by a row of the table that owns it.
 
 ## Code comments
 - Short, clear, focused; explain only the code they sit on. No diff/change notes ("added", "now", "was").
