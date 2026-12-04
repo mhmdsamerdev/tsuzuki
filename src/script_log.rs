@@ -327,806 +327,495 @@ fn merge_streams_freshest_wins(entries: Vec<ScriptLogEntry>) -> Vec<ScriptLogEnt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::tempdir;
-    use std::fs::{self as std_fs, File};
-    use std::io::Write;
+    use crate::testutil::{TempDir, tempdir};
+    use std::fs::File;
     use std::time::Duration;
 
-    fn write_entry(path: &Path, contents: &str) {
-        if let Some(parent) = path.parent() {
-            std_fs::create_dir_all(parent).unwrap();
+    /// A second-aligned mtime, `secs` after a fixed base.
+    fn at(secs: u64) -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + secs)
+    }
+
+    fn write(path: &Path, text: &str, mtime: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(at(mtime)).unwrap();
+    }
+
+    /// A temp dir holding empty `touch` files and `(target, link)` symlinks,
+    /// all relative to it.
+    fn layout(touch: &[&str], links: &[(&str, &str)]) -> TempDir {
+        let dir = tempdir().unwrap();
+        for rel in touch {
+            write(&dir.path().join(rel), "", 0);
         }
-        let mut f = File::create(path).unwrap();
-        f.write_all(contents.as_bytes()).unwrap();
-    }
-
-    fn touch(path: &Path) {
-        if let Some(parent) = path.parent() {
-            std_fs::create_dir_all(parent).unwrap();
+        for (target, link) in links {
+            let link = dir.path().join(link);
+            fs::create_dir_all(link.parent().unwrap()).unwrap();
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(dir.path().join(target), link).unwrap();
         }
-        File::create(path).unwrap();
+        dir
     }
 
-    /// An exact, second-aligned mtime for whole-value entry comparisons.
-    fn fixed_mtime() -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000)
+    fn roots_in(dir: &TempDir, roots: &[&str]) -> Vec<String> {
+        let abs = |r: &&str| dir.path().join(r).to_string_lossy().into_owned();
+        roots.iter().map(abs).collect()
     }
 
-    #[test]
-    fn a_normal_eof_entry_parses_all_fields() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("abc123");
-        write_entry(
-            &entry_path,
-            "# /home/user/Anime/Show/ep01.mkv\nduration=1420.500000\nposition=1418.250000\nreason=eof\n",
-        );
+    #[derive(Default)]
+    struct Fields {
+        duration: Option<f64>,
+        position: Option<f64>,
+        reason: &'static str,
+        title: Option<&'static str>,
+    }
 
-        let entry = parse_entry_file(&entry_path).unwrap();
-        assert_eq!(
-            entry.source_path,
-            PathBuf::from("/home/user/Anime/Show/ep01.mkv")
-        );
-        assert_eq!(entry.duration, Some(1420.5));
-        assert_eq!(entry.position, Some(1418.25));
-        assert_eq!(entry.reason, "eof");
+    struct ParseCase {
+        name: &'static str,
+        /// The lines after the path line.
+        tail: &'static str,
+        want: Option<Fields>,
     }
 
     #[test]
-    fn empty_duration_and_position_values_parse_as_none() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("noduration");
-        write_entry(
-            &entry_path,
-            "# /home/user/Anime/Show/ep01.mkv\nduration=\nposition=\nreason=quit\n",
-        );
-
-        let entry = parse_entry_file(&entry_path).unwrap();
-        assert_eq!(entry.duration, None);
-        assert_eq!(entry.position, None);
-        assert_eq!(entry.reason, "quit");
-    }
-
-    #[test]
-    fn a_stream_entry_keeps_its_title_line_verbatim() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("stream");
-        write_entry(
-            &entry_path,
-            "# https://cdn.example/x/index.m3u8?t=abc\ntitle=Blue Lock Episode 9\nduration=1400.5\nposition=312.25\nreason=quit\n",
-        );
-
-        let entry = parse_entry_file(&entry_path).unwrap();
-        assert_eq!(
-            (
-                entry.source_path,
-                entry.duration,
-                entry.position,
-                entry.reason,
-                entry.title
-            ),
-            (
-                PathBuf::from("https://cdn.example/x/index.m3u8?t=abc"),
-                Some(1400.5),
-                Some(312.25),
-                "quit".to_string(),
-                Some("Blue Lock Episode 9".to_string()),
-            )
-        );
-    }
-
-    #[test]
-    fn an_entry_without_or_with_an_empty_title_line_has_no_title() {
-        let dir = tempdir().unwrap();
-        for (name, contents) in [
-            (
-                "plain",
-                "# /home/user/Anime/Show/ep01.mkv\nduration=5.0\nposition=1.0\nreason=quit\n",
-            ),
-            (
-                "empty",
-                "# https://cdn.example/a\ntitle=\nduration=5.0\nposition=1.0\nreason=quit\n",
-            ),
-        ] {
-            let entry_path = dir.path().join(name);
-            write_entry(&entry_path, contents);
-            assert_eq!(parse_entry_file(&entry_path).unwrap().title, None, "{name}");
-        }
-    }
-
-    #[test]
-    fn a_redirect_entry_is_discarded() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("redirect");
-        write_entry(
-            &entry_path,
-            "# /home/user/Anime/Show/ep01.mkv\nduration=\nposition=\nreason=redirect\n",
-        );
-
-        assert!(parse_entry_file(&entry_path).is_none());
-    }
-
-    #[test]
-    fn a_malformed_entry_missing_the_comment_line_is_skipped() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("garbage");
-        write_entry(&entry_path, "not a comment line at all\nreason=eof\n");
-
-        assert!(parse_entry_file(&entry_path).is_none());
-    }
-
-    #[test]
-    fn a_malformed_entry_missing_reason_is_skipped() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("noreason");
-        write_entry(
-            &entry_path,
-            "# /home/user/Anime/Show/ep01.mkv\nduration=5.0\nposition=5.0\n",
-        );
-
-        assert!(parse_entry_file(&entry_path).is_none());
-    }
-
-    #[test]
-    fn a_malformed_entry_with_unparseable_duration_is_skipped() {
-        let dir = tempdir().unwrap();
-        let entry_path = dir.path().join("baddur");
-        write_entry(
-            &entry_path,
-            "# /home/user/Anime/Show/ep01.mkv\nduration=not-a-number\nposition=\nreason=eof\n",
-        );
-
-        assert!(parse_entry_file(&entry_path).is_none());
-    }
-
-    #[test]
-    fn a_malformed_entry_alongside_a_valid_one_does_not_abort_the_scan() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let log_dir = dir.path().join("mpv-log");
-        touch(&root.join("Show").join("ep01.mkv"));
-        touch(&root.join("Show").join("ep02.mkv"));
-
-        write_entry(
-            &log_dir.join("valid"),
-            &format!(
-                "# {}\nduration=1000.0\nposition=990.0\nreason=eof\n",
-                root.join("Show").join("ep01.mkv").display()
-            ),
-        );
-        write_entry(&log_dir.join("malformed"), "garbage, no comment line\n");
-        let mtime = fixed_mtime();
-        set_mtime(&log_dir.join("valid"), mtime);
-
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(std::slice::from_ref(&log_dir), &tracked_roots, None);
-
-        let source = root.join("Show").join("ep01.mkv");
-        assert_eq!(
-            entries,
-            BTreeMap::from([(
-                std_fs::canonicalize(&source).unwrap(),
-                ScriptLogEntry {
-                    source_path: source,
-                    duration: Some(1000.0),
-                    position: Some(990.0),
-                    reason: "eof".to_string(),
+    fn parse_entry_file_reads_fields_and_skips_redirect_and_malformed() {
+        let cases = [
+            ParseCase {
+                name: "full",
+                tail: "duration=1420.5\nposition=1418.25\nreason=eof",
+                want: Some(Fields {
+                    duration: Some(1420.5),
+                    position: Some(1418.25),
+                    reason: "eof",
                     title: None,
-                    mtime,
-                }
-            )])
-        );
-    }
-
-    #[test]
-    fn an_entry_outside_every_tracked_root_is_filtered_out() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        std_fs::create_dir_all(&root).unwrap();
-        let log_dir = dir.path().join("mpv-log");
-
-        write_entry(
-            &log_dir.join("entry"),
-            &format!(
-                "# {}\nduration=\nposition=\nreason=eof\n",
-                dir.path().join("SomewhereElse").join("clip.mkv").display()
-            ),
-        );
-
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(std::slice::from_ref(&log_dir), &tracked_roots, None);
-        assert!(entries.is_empty());
-    }
-
-    #[test]
-    fn is_under_a_tracked_root_accepts_a_file_below_the_root_and_rejects_a_sibling_dir() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let tracked = vec![root.to_string_lossy().into_owned()];
-        touch(&root.join("Show").join("ep01.mkv"));
-        touch(&dir.path().join("Anime2").join("Show").join("ep01.mkv"));
-
-        assert!(is_under_a_tracked_root(
-            &normalize(&root.join("Show").join("ep01.mkv"), None),
-            &resolve_roots(&tracked, None),
-        ));
-        assert!(!is_under_a_tracked_root(
-            &normalize(
-                &dir.path().join("Anime2").join("Show").join("ep01.mkv"),
-                None
-            ),
-            &resolve_roots(&tracked, None),
-        ));
-    }
-
-    #[test]
-    fn is_under_a_tracked_root_with_a_root_and_file_missing_on_disk_matches_by_prefix() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime"); // never created
-        let tracked = vec![root.to_string_lossy().into_owned()];
-
-        assert!(is_under_a_tracked_root(
-            &normalize(&root.join("Show").join("ep01.mkv"), None),
-            &resolve_roots(&tracked, None),
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn is_under_a_tracked_root_accepts_a_file_under_a_symlinked_series_folder() {
-        // `normalize` resolves the file through the symlink to a path outside
-        // the root, so only the per-series fallback can match it.
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        std_fs::create_dir_all(&root).unwrap();
-        let real_storage = dir.path().join("real_storage").join("Dungeon Meshi");
-        touch(&real_storage.join("ep01.mkv"));
-        symlink(&real_storage, root.join("Dungeon Meshi")).unwrap();
-        let tracked = vec![root.to_string_lossy().into_owned()];
-
-        assert!(is_under_a_tracked_root(
-            &normalize(&root.join("Dungeon Meshi").join("ep01.mkv"), None),
-            &resolve_roots(&tracked, None),
-        ));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn scan_keeps_entries_logged_through_symlinked_seasons_and_episode_files_inside_a_real_series()
-    {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("tv");
-        let log_dir = dir.path().join("mpv-log");
-        let storage = dir.path().join("storage");
-        touch(&storage.join("Lupin S02").join("ep01.mkv"));
-        touch(&storage.join("ep02.mkv"));
-        touch(&storage.join("stray.mkv"));
-        std_fs::create_dir_all(root.join("Lupin")).unwrap();
-        symlink(
-            storage.join("Lupin S02"),
-            root.join("Lupin").join("Lupin S02"),
-        )
-        .unwrap();
-        std_fs::create_dir_all(root.join("Show")).unwrap();
-        symlink(storage.join("ep02.mkv"), root.join("Show").join("ep02.mkv")).unwrap();
-
-        let logged = [
-            ("a", root.join("Lupin/Lupin S02/ep01.mkv")),
-            ("b", root.join("Show/ep02.mkv")),
-            ("c", storage.join("stray.mkv")),
+                }),
+            },
+            ParseCase {
+                name: "empty_values_are_none",
+                tail: "duration=\nposition=\nreason=quit",
+                want: Some(Fields {
+                    reason: "quit",
+                    ..Default::default()
+                }),
+            },
+            ParseCase {
+                name: "title_kept_verbatim",
+                tail: "title=Blue Lock Episode 9\nreason=quit",
+                want: Some(Fields {
+                    reason: "quit",
+                    title: Some("Blue Lock Episode 9"),
+                    ..Default::default()
+                }),
+            },
+            ParseCase {
+                name: "empty_title_is_none",
+                tail: "title=\nreason=quit",
+                want: Some(Fields {
+                    reason: "quit",
+                    ..Default::default()
+                }),
+            },
         ];
-        for (name, path) in &logged {
-            write_entry(
-                &log_dir.join(name),
-                &format!(
-                    "# {}\nduration=2400.0\nposition=500.0\nreason=quit\n",
-                    path.display()
-                ),
-            );
+        let dir = tempdir().unwrap();
+        for case in cases {
+            let path = dir.path().join(case.name);
+            write(&path, &format!("# /a/ep.mkv\n{}\n", case.tail), 0);
+            let want = case.want.map(|f| ScriptLogEntry {
+                source_path: PathBuf::from("/a/ep.mkv"),
+                duration: f.duration,
+                position: f.position,
+                reason: f.reason.to_string(),
+                title: f.title.map(String::from),
+                mtime: at(0),
+            });
+            assert_eq!(parse_entry_file(&path), want, "{}", case.name);
         }
-
-        let tracked = vec![root.to_string_lossy().into_owned()];
-        let kept: Vec<PathBuf> = scan_script_log(std::slice::from_ref(&log_dir), &tracked, None)
-            .into_values()
-            .map(|e| e.source_path)
-            .collect();
-        let mut kept = kept;
-        kept.sort();
-        let mut expected = vec![logged[0].1.clone(), logged[1].1.clone()];
-        expected.sort();
-        assert_eq!(kept, expected);
-    }
-
-    fn resolved_for(roots: &[&Path]) -> Vec<ResolvedRoot> {
-        let tracked: Vec<String> = roots
-            .iter()
-            .map(|r| r.to_string_lossy().into_owned())
-            .collect();
-        resolve_roots(&tracked, None)
-    }
-
-    #[test]
-    fn logged_series_names_the_depth_one_directory_under_the_most_specific_root() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let rewatches = anime.join("Rewatches");
-        let resolved = resolved_for(&[&anime, &rewatches]);
-
-        assert_eq!(
-            logged_series(&resolved, &anime.join("Lupin/S02/ep01.mkv")),
-            Some((anime.to_string_lossy().into_owned(), "Lupin".to_string()))
-        );
-        assert_eq!(
-            logged_series(&resolved, &rewatches.join("Monster/ep01.mkv")),
-            Some((
-                rewatches.to_string_lossy().into_owned(),
-                "Monster".to_string()
-            ))
-        );
-    }
-
-    #[test]
-    fn logged_series_rejects_loose_files_parent_traversal_and_outside_paths() {
-        let dir = tempdir().unwrap();
-        let anime = dir.path().join("Anime");
-        let resolved = resolved_for(&[&anime]);
-
-        // A file directly in the root names no series.
-        assert_eq!(logged_series(&resolved, &anime.join("loose.mkv")), None);
-        assert_eq!(logged_series(&resolved, &anime), None);
-        // `..` could name the root's parent as a series.
-        assert_eq!(
-            logged_series(&resolved, &anime.join("../Other/ep01.mkv")),
-            None
-        );
-        assert_eq!(
-            logged_series(&resolved, &anime.join("Show/../ep01.mkv")),
-            None
-        );
-        // Textually outside the root, including a sibling that shares its name prefix.
-        assert_eq!(
-            logged_series(&resolved, &dir.path().join("Anime2/Show/ep01.mkv")),
-            None
-        );
-        assert_eq!(
-            logged_series(&resolved, &dir.path().join("Downloads/clip.mkv")),
-            None
-        );
-    }
-
-    #[test]
-    fn logged_series_with_two_spellings_of_one_root_picks_the_first_listed() {
-        let home = Path::new("/home/u");
-        let resolved = resolve_roots(
-            &["~/Anime".to_string(), "/home/u/Anime".to_string()],
-            Some(home),
-        );
-
-        assert_eq!(
-            logged_series(&resolved, Path::new("/home/u/Anime/Show/ep01.mkv")),
-            Some(("~/Anime".to_string(), "Show".to_string()))
-        );
-    }
-
-    #[test]
-    fn logged_series_expands_a_tilde_root_and_ignores_a_trailing_slash() {
-        let home = Path::new("/home/u");
-        let resolved = resolve_roots(&["~/Anime/".to_string()], Some(home));
-
-        assert_eq!(
-            logged_series(&resolved, Path::new("/home/u/Anime/Show/ep01.mkv")),
-            Some(("~/Anime/".to_string(), "Show".to_string()))
-        );
-    }
-
-    #[test]
-    fn a_redirect_entry_never_survives_a_full_directory_scan() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let log_dir = dir.path().join("mpv-log");
-        touch(&root.join("Show").join("ep01.mkv"));
-
-        write_entry(
-            &log_dir.join("entry"),
-            &format!(
-                "# {}\nduration=1000.0\nposition=999.0\nreason=redirect\n",
-                root.join("Show").join("ep01.mkv").display()
+        // Redirect and malformed entries yield nothing.
+        for (name, text) in [
+            ("redirect", "# /a/ep.mkv\nposition=9.0\nreason=redirect\n"),
+            (
+                "missing_reason",
+                "# /a/ep.mkv\nduration=5.0\nposition=5.0\n",
             ),
-        );
+            ("empty_reason", "# /a/ep.mkv\nreason=\n"),
+            ("bad_duration", "# /a/ep.mkv\nduration=nope\nreason=eof\n"),
+            ("bad_position", "# /a/ep.mkv\nposition=abc\nreason=eof\n"),
+            ("no_comment", "garbage\nreason=eof\n"),
+            ("empty_path", "# \nreason=eof\n"),
+        ] {
+            let path = dir.path().join(name);
+            write(&path, text, 0);
+            assert_eq!(parse_entry_file(&path), None, "{name}");
+        }
+    }
 
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(std::slice::from_ref(&log_dir), &tracked_roots, None);
-        assert!(entries.is_empty());
+    /// A local-file quit entry for `src` under the temp dir (`@`).
+    fn q(src: &str, pos: &str) -> String {
+        format!("# @/{src}\nduration=\nposition={pos}\nreason=quit\n")
+    }
+
+    /// A stream entry.
+    fn st(url: &str, title: &str, pos: &str, reason: &str) -> String {
+        format!("# {url}\ntitle={title}\nposition={pos}\nreason={reason}\n")
+    }
+
+    #[derive(Default)]
+    struct ScanCase {
+        name: &'static str,
+        touch: &'static [&'static str],
+        /// `(target, link)`.
+        links: &'static [(&'static str, &'static str)],
+        roots: &'static [&'static str],
+        /// `(log dir, file name, text, mtime)`.
+        logged: Vec<(&'static str, &'static str, String, u64)>,
+        /// `(canonical key, source path, position, mtime)`, relative to the temp dir.
+        files: &'static [(&'static str, &'static str, Option<f64>, u64)],
+        /// `(title, source, position)`, ordered by title.
+        streams: &'static [(&'static str, &'static str, Option<f64>)],
     }
 
     #[test]
-    fn scanning_a_missing_directory_returns_an_empty_result_not_an_error() {
-        let dir = tempdir().unwrap();
-        let missing = dir.path().join("does-not-exist");
-        let entries = scan_script_log(std::slice::from_ref(&missing), &[], None);
-        assert!(entries.is_empty());
+    fn scan_script_log_full_keeps_tracked_entries_and_the_freshest_per_path_and_title() {
+        const EP1: &str = "Anime/Show/ep01.mkv";
+        const EP_Y: &str = "Anime/Show/y.mkv";
+        let cases = [
+            // a malformed or redirect file must not abort the scan or survive it
+            ScanCase {
+                name: "bad_entries_skipped_valid_kept",
+                touch: &[EP1],
+                roots: &["Anime"],
+                logged: vec![
+                    ("log", "ok", q(EP1, "990.0"), 0),
+                    ("log", "bad", "garbage\n".into(), 0),
+                    (
+                        "log",
+                        "rd",
+                        "# @/Anime/Show/ep02.mkv\nreason=redirect\n".into(),
+                        0,
+                    ),
+                ],
+                files: &[(EP1, EP1, Some(990.0), 0)],
+                ..Default::default()
+            },
+            ScanCase {
+                name: "outside_every_root_dropped_incl_prefix_sibling",
+                touch: &[EP1, "Anime2/Show/ep01.mkv"],
+                roots: &["Anime"],
+                logged: vec![
+                    ("log", "a", q("Elsewhere/clip.mkv", "1.0"), 0),
+                    ("log", "b", q("Anime2/Show/ep01.mkv", "1.0"), 0),
+                ],
+                ..Default::default()
+            },
+            // a fresher duplicate of x must not drop the undisputed y
+            ScanCase {
+                name: "freshest_per_path_across_dirs",
+                touch: &[EP1, EP_Y],
+                roots: &["Anime"],
+                logged: vec![
+                    ("a", "x", q(EP1, "10.0"), 0),
+                    ("a", "y", q(EP_Y, "20.0"), 0),
+                    ("b", "x", q(EP1, "99.0"), 120),
+                ],
+                files: &[(EP1, EP1, Some(99.0), 120), (EP_Y, EP_Y, Some(20.0), 0)],
+                ..Default::default()
+            },
+            ScanCase {
+                name: "symlinked_root_and_real_path_share_one_key",
+                touch: &["disk/Anime/Show/ep01.mkv"],
+                links: &[("disk/Anime", "Anime")],
+                roots: &["Anime"],
+                logged: vec![
+                    ("native", "e", q("disk/Anime/Show/ep01.mkv", "100.0"), 0),
+                    ("flatpak", "e", q(EP1, "200.0"), 60),
+                ],
+                files: &[("disk/Anime/Show/ep01.mkv", EP1, Some(200.0), 60)],
+                ..Default::default()
+            },
+            ScanCase {
+                name: "symlinked_season_and_episode_kept_stray_dropped",
+                touch: &[
+                    "storage/Lupin S02/ep01.mkv",
+                    "storage/ep02.mkv",
+                    "storage/stray.mkv",
+                ],
+                links: &[
+                    ("storage/Lupin S02", "tv/Lupin/Lupin S02"),
+                    ("storage/ep02.mkv", "tv/Show/ep02.mkv"),
+                ],
+                roots: &["tv"],
+                logged: vec![
+                    ("log", "a", q("tv/Lupin/Lupin S02/ep01.mkv", "5.0"), 0),
+                    ("log", "b", q("tv/Show/ep02.mkv", "6.0"), 0),
+                    ("log", "c", q("storage/stray.mkv", "7.0"), 0),
+                ],
+                files: &[
+                    (
+                        "storage/Lupin S02/ep01.mkv",
+                        "tv/Lupin/Lupin S02/ep01.mkv",
+                        Some(5.0),
+                        0,
+                    ),
+                    ("storage/ep02.mkv", "tv/Show/ep02.mkv", Some(6.0), 0),
+                ],
+                ..Default::default()
+            },
+            // the greater source path wins an mtime tie, whichever dir is read first
+            ScanCase {
+                name: "streams_freshest_per_title_split_from_files",
+                touch: &[EP1],
+                roots: &["Anime"],
+                logged: vec![
+                    ("native", "l", q(EP1, ""), 0),
+                    (
+                        "native",
+                        "s9",
+                        st("https://x/old", "Ep 9", "100.0", "quit"),
+                        0,
+                    ),
+                    (
+                        "flatpak",
+                        "s9",
+                        st("https://x/new", "Ep 9", "900.0", "quit"),
+                        60,
+                    ),
+                    ("flatpak", "s10", st("https://x/o", "Ep 10", "", "eof"), 0),
+                    ("native", "s8", st("https://x/a", "Ep 8", "1.0", "quit"), 0),
+                    ("flatpak", "s8", st("https://x/b", "Ep 8", "2.0", "quit"), 0),
+                ],
+                files: &[(EP1, EP1, None, 0)],
+                streams: &[
+                    ("Ep 10", "https://x/o", None),
+                    ("Ep 8", "https://x/b", Some(2.0)),
+                    ("Ep 9", "https://x/new", Some(900.0)),
+                ],
+                ..Default::default()
+            },
+            ScanCase {
+                name: "stream_redirect_and_malformed_skipped_good_kept",
+                logged: vec![
+                    ("log", "r", st("https://x/r", "Ep 1", "9.0", "redirect"), 0),
+                    ("log", "m", st("https://x/m", "Ep 2", "abc", "quit"), 0),
+                    ("log", "g", st("https://x/g", "Ep 3", "60.0", "quit"), 0),
+                ],
+                streams: &[("Ep 3", "https://x/g", Some(60.0))],
+                ..Default::default()
+            },
+        ];
+        for case in cases {
+            if !cfg!(unix) && !case.links.is_empty() {
+                continue;
+            }
+            let dir = layout(case.touch, case.links);
+            let tmp = dir.path().to_string_lossy().into_owned();
+            let mut log_dirs: Vec<&str> = Vec::new();
+            for (d, name, text, mtime) in &case.logged {
+                write(
+                    &dir.path().join(d).join(name),
+                    &text.replace('@', &tmp),
+                    *mtime,
+                );
+                if !log_dirs.contains(d) {
+                    log_dirs.push(d);
+                }
+            }
+            // A missing dir is skipped wherever it sits in the read order.
+            log_dirs.push("missing-log");
+            let roots = roots_in(&dir, case.roots);
+            let resolved = resolve_roots(&roots, None);
+
+            let want_files: BTreeMap<PathBuf, ScriptLogEntry> = case
+                .files
+                .iter()
+                .map(|&(key, source, position, mtime)| {
+                    let entry = ScriptLogEntry {
+                        source_path: dir.path().join(source),
+                        duration: None,
+                        position,
+                        reason: "quit".to_string(),
+                        title: None,
+                        mtime: at(mtime),
+                    };
+                    (fs::canonicalize(dir.path().join(key)).unwrap(), entry)
+                })
+                .collect();
+            let want_streams: Vec<_> = case
+                .streams
+                .iter()
+                .map(|&(title, url, pos)| (title.to_string(), PathBuf::from(url), pos))
+                .collect();
+
+            for reversed in [false, true] {
+                let mut order: Vec<PathBuf> = log_dirs.iter().map(|d| dir.path().join(d)).collect();
+                if reversed {
+                    order.reverse();
+                }
+                let files = scan_script_log(&order, &roots, None);
+                let scan = scan_script_log_full(&order, &resolved, None);
+                let streams: Vec<_> = scan
+                    .streams
+                    .into_iter()
+                    .map(|e| (e.title.unwrap(), e.source_path, e.position))
+                    .collect();
+                assert_eq!(files, want_files, "{} files reversed={reversed}", case.name);
+                assert_eq!(
+                    scan.files, want_files,
+                    "{} full reversed={reversed}",
+                    case.name
+                );
+                assert_eq!(
+                    streams, want_streams,
+                    "{} streams reversed={reversed}",
+                    case.name
+                );
+            }
+        }
     }
 
-    // --- Candidate directory list (the Flatpak correction) ---
+    struct UnderCase {
+        name: &'static str,
+        touch: &'static [&'static str],
+        /// `(target, link)`.
+        links: &'static [(&'static str, &'static str)],
+        file: &'static str,
+        want: bool,
+    }
 
     #[test]
-    fn mpv_log_dirs_includes_the_flatpak_remapped_path_when_home_is_known() {
-        // Regression: Flatpak mpv writes under its own XDG_DATA_HOME, so the
-        // Flatpak candidate must be listed whenever a home directory is known,
-        // even if the native data dir fails to resolve.
-        let home = PathBuf::from("/home/user");
-        let dirs = mpv_log_dirs(Some(&home));
+    fn is_under_a_tracked_root_matches_by_prefix_or_symlinked_series() {
+        let cases = [
+            UnderCase {
+                name: "sibling_prefix_rejected",
+                touch: &["Anime2/S/e.mkv"],
+                links: &[],
+                file: "Anime2/S/e.mkv",
+                want: false,
+            },
+            // neither the root nor the file exists on disk
+            UnderCase {
+                name: "missing_paths_match_by_prefix",
+                touch: &[],
+                links: &[],
+                file: "Anime/S/e.mkv",
+                want: true,
+            },
+            // the file resolves outside the root, so only the series fallback matches
+            UnderCase {
+                name: "symlinked_series_folder",
+                touch: &["real/S/e.mkv"],
+                links: &[("real/S", "Anime/S")],
+                file: "Anime/S/e.mkv",
+                want: true,
+            },
+        ];
+        for case in cases {
+            if !cfg!(unix) && !case.links.is_empty() {
+                continue;
+            }
+            let dir = layout(case.touch, case.links);
+            let resolved = resolve_roots(&roots_in(&dir, &["Anime"]), None);
+            let real = normalize(&dir.path().join(case.file), None);
+            assert_eq!(
+                is_under_a_tracked_root(&real, &resolved),
+                case.want,
+                "{}",
+                case.name
+            );
+        }
+    }
 
-        if std::env::consts::OS == "linux" {
-            assert!(
-                dirs.contains(&home.join(".var/app/io.mpv.Mpv/data/tsuzuki/mpv-log")),
-                "expected the Flatpak-remapped candidate in {dirs:?}"
+    struct SeriesCase {
+        name: &'static str,
+        roots: &'static [&'static str],
+        logged: &'static str,
+        /// `(root as typed, series)`.
+        want: Option<(&'static str, &'static str)>,
+    }
+
+    #[test]
+    fn logged_series_names_the_depth_one_dir_under_the_most_specific_root() {
+        let cases = [
+            SeriesCase {
+                name: "outer",
+                roots: &["/m/A", "/m/A/R"],
+                logged: "/m/A/Lupin/S02/e.mkv",
+                want: Some(("/m/A", "Lupin")),
+            },
+            SeriesCase {
+                name: "nested_wins",
+                roots: &["/m/A", "/m/A/R"],
+                logged: "/m/A/R/Monster/e.mkv",
+                want: Some(("/m/A/R", "Monster")),
+            },
+            SeriesCase {
+                name: "loose_file",
+                roots: &["/m/A"],
+                logged: "/m/A/loose.mkv",
+                want: None,
+            },
+            SeriesCase {
+                name: "dotdot_out",
+                roots: &["/m/A"],
+                logged: "/m/A/../O/e.mkv",
+                want: None,
+            },
+            SeriesCase {
+                name: "dotdot_inside",
+                roots: &["/m/A"],
+                logged: "/m/A/S/../e.mkv",
+                want: None,
+            },
+            SeriesCase {
+                name: "prefix_sibling",
+                roots: &["/m/A"],
+                logged: "/m/A2/S/e.mkv",
+                want: None,
+            },
+            SeriesCase {
+                name: "first_spelling_wins",
+                roots: &["~/A", "/home/u/A"],
+                logged: "/home/u/A/S/e.mkv",
+                want: Some(("~/A", "S")),
+            },
+            SeriesCase {
+                name: "tilde_trailing_slash",
+                roots: &["~/A/"],
+                logged: "/home/u/A/S/e.mkv",
+                want: Some(("~/A/", "S")),
+            },
+        ];
+        for case in cases {
+            let roots: Vec<String> = case.roots.iter().map(|r| r.to_string()).collect();
+            let resolved = resolve_roots(&roots, Some(Path::new("/home/u")));
+            let want = case
+                .want
+                .map(|(root, series)| (root.to_string(), series.to_string()));
+            assert_eq!(
+                logged_series(&resolved, Path::new(case.logged)),
+                want,
+                "{}",
+                case.name
             );
         }
     }
 
     #[test]
-    fn mpv_log_dirs_without_home_returns_only_the_native_candidate() {
-        // Without a home directory only the native candidate remains.
-        let expected: Vec<PathBuf> = dirs::data_dir()
+    fn mpv_log_dirs_lists_native_and_the_flatpak_remap_only_when_home_is_known() {
+        // Flatpak mpv writes under its own XDG_DATA_HOME, so its dir is listed
+        // whenever home is known, even if the native dir fails to resolve.
+        let native: Vec<PathBuf> = dirs::data_dir()
             .map(|d| d.join("tsuzuki").join("mpv-log"))
             .into_iter()
             .collect();
-        assert_eq!(mpv_log_dirs(None), expected);
-    }
+        assert_eq!(mpv_log_dirs(None), native);
 
-    // --- Cross-directory merge: per-path freshest-file-wins ---
-
-    fn set_mtime(path: &Path, when: SystemTime) {
-        let file = File::options().write(true).open(path).unwrap();
-        file.set_modified(when).unwrap();
-    }
-
-    #[test]
-    fn same_source_path_across_two_candidate_directories_the_newer_mtime_wins() {
-        // A stale native-path entry and a fresher Flatpak-path entry for the
-        // same source: the fresher one wins.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Show").join("ep01.mkv"));
-
-        let native_dir = dir.path().join("native-log");
-        let flatpak_dir = dir.path().join("flatpak-log");
-        let source = root.join("Show").join("ep01.mkv");
-
-        write_entry(
-            &native_dir.join("entry"),
-            &format!(
-                "# {}\nduration=\nposition=100.0\nreason=quit\n",
-                source.display()
-            ),
-        );
-        write_entry(
-            &flatpak_dir.join("entry"),
-            &format!(
-                "# {}\nduration=\nposition=200.0\nreason=quit\n",
-                source.display()
-            ),
-        );
-
-        let now = fixed_mtime();
-        set_mtime(&native_dir.join("entry"), now - Duration::from_secs(60));
-        set_mtime(&flatpak_dir.join("entry"), now);
-
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(&[native_dir, flatpak_dir], &tracked_roots, None);
-
-        assert_eq!(
-            entries,
-            BTreeMap::from([(
-                std_fs::canonicalize(&source).unwrap(),
-                ScriptLogEntry {
-                    source_path: source,
-                    duration: None,
-                    position: Some(200.0),
-                    reason: "quit".to_string(),
-                    title: None,
-                    mtime: now,
-                }
-            )])
-        );
-    }
-
-    #[test]
-    fn merge_is_per_path_not_per_directory() {
-        // A fresher duplicate of X must not drop the undisputed Y entry from the
-        // first directory.
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Show").join("x.mkv"));
-        touch(&root.join("Show").join("y.mkv"));
-
-        let dir_a = dir.path().join("log_a");
-        let dir_b = dir.path().join("log_b");
-        let x = root.join("Show").join("x.mkv");
-        let y = root.join("Show").join("y.mkv");
-
-        write_entry(
-            &dir_a.join("x-entry"),
-            &format!("# {}\nduration=\nposition=10.0\nreason=quit\n", x.display()),
-        );
-        write_entry(
-            &dir_a.join("y-entry"),
-            &format!("# {}\nduration=\nposition=20.0\nreason=quit\n", y.display()),
-        );
-        write_entry(
-            &dir_b.join("x-entry"),
-            &format!("# {}\nduration=\nposition=99.0\nreason=quit\n", x.display()),
-        );
-
-        let now = fixed_mtime();
-        let earlier = now - Duration::from_secs(120);
-        set_mtime(&dir_a.join("x-entry"), earlier);
-        set_mtime(&dir_a.join("y-entry"), earlier);
-        set_mtime(&dir_b.join("x-entry"), now);
-
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(&[dir_a, dir_b], &tracked_roots, None);
-
-        // dir_b's fresher X wins; dir_a's undisputed Y survives.
-        assert_eq!(
-            entries,
-            BTreeMap::from([
-                (
-                    std_fs::canonicalize(&x).unwrap(),
-                    ScriptLogEntry {
-                        source_path: x,
-                        duration: None,
-                        position: Some(99.0),
-                        reason: "quit".to_string(),
-                        title: None,
-                        mtime: now,
-                    }
-                ),
-                (
-                    std_fs::canonicalize(&y).unwrap(),
-                    ScriptLogEntry {
-                        source_path: y,
-                        duration: None,
-                        position: Some(20.0),
-                        reason: "quit".to_string(),
-                        title: None,
-                        mtime: earlier,
-                    }
-                ),
-            ])
-        );
-    }
-
-    #[test]
-    fn scan_with_many_untracked_entries_keeps_exactly_the_tracked_one() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        let log_dir = dir.path().join("mpv-log");
-        for i in 0..5 {
-            touch(&root.join(format!("Show {i}")).join("ep01.mkv"));
+        let home = PathBuf::from("/home/user");
+        let mut want = native;
+        if std::env::consts::OS == "linux" {
+            want.push(home.join(".var/app/io.mpv.Mpv/data/tsuzuki/mpv-log"));
         }
-        for n in 0..200 {
-            write_entry(
-                &log_dir.join(format!("u{n}")),
-                &format!(
-                    "# {}\nduration=\nposition=300.0\nreason=quit\n",
-                    dir.path()
-                        .join("Downloads")
-                        .join(format!("clip{n}.mkv"))
-                        .display()
-                ),
-            );
-        }
-        let tracked = root.join("Show 3").join("ep01.mkv");
-        write_entry(
-            &log_dir.join("t"),
-            &format!(
-                "# {}\nduration=1400.0\nposition=300.0\nreason=quit\n",
-                tracked.display()
-            ),
-        );
-        let mtime = fixed_mtime();
-        set_mtime(&log_dir.join("t"), mtime);
-
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(std::slice::from_ref(&log_dir), &tracked_roots, None);
-
-        assert_eq!(
-            entries,
-            BTreeMap::from([(
-                std_fs::canonicalize(&tracked).unwrap(),
-                ScriptLogEntry {
-                    source_path: tracked,
-                    duration: Some(1400.0),
-                    position: Some(300.0),
-                    reason: "quit".to_string(),
-                    title: None,
-                    mtime,
-                }
-            )])
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn scan_keys_one_file_spelled_through_a_symlinked_root_and_its_real_path_once() {
-        use std::os::unix::fs::symlink;
-
-        let dir = tempdir().unwrap();
-        let real_root = dir.path().join("disk").join("Anime");
-        touch(&real_root.join("Show").join("ep01.mkv"));
-        let linked_root = dir.path().join("Anime");
-        symlink(&real_root, &linked_root).unwrap();
-
-        let native_dir = dir.path().join("native-log");
-        let flatpak_dir = dir.path().join("flatpak-log");
-        let via_link = linked_root.join("Show").join("ep01.mkv");
-        let via_real = real_root.join("Show").join("ep01.mkv");
-        write_entry(
-            &native_dir.join("entry"),
-            &format!(
-                "# {}\nduration=\nposition=100.0\nreason=quit\n",
-                via_real.display()
-            ),
-        );
-        write_entry(
-            &flatpak_dir.join("entry"),
-            &format!(
-                "# {}\nduration=\nposition=200.0\nreason=quit\n",
-                via_link.display()
-            ),
-        );
-        let now = fixed_mtime();
-        set_mtime(&native_dir.join("entry"), now - Duration::from_secs(60));
-        set_mtime(&flatpak_dir.join("entry"), now);
-
-        let tracked_roots = vec![linked_root.to_string_lossy().into_owned()];
-        let entries = scan_script_log(&[native_dir, flatpak_dir], &tracked_roots, None);
-
-        assert_eq!(
-            entries,
-            BTreeMap::from([(
-                std_fs::canonicalize(&via_real).unwrap(),
-                ScriptLogEntry {
-                    source_path: via_link,
-                    duration: None,
-                    position: Some(200.0),
-                    reason: "quit".to_string(),
-                    title: None,
-                    mtime: now,
-                }
-            )])
-        );
-    }
-
-    #[test]
-    fn scan_separates_stream_entries_and_keeps_the_freshest_per_title_across_dirs() {
-        let dir = tempdir().unwrap();
-        let root = dir.path().join("Anime");
-        touch(&root.join("Show").join("ep01.mkv"));
-        let native = dir.path().join("native-log");
-        let flatpak = dir.path().join("flatpak-log");
-        write_entry(
-            &native.join("local"),
-            &format!(
-                "# {}\nduration=\nposition=\nreason=eof\n",
-                root.join("Show").join("ep01.mkv").display()
-            ),
-        );
-        write_entry(
-            &native.join("stream"),
-            "# https://cdn.example/old\ntitle=Blue Lock Episode 9\nduration=1400.0\nposition=100.0\nreason=quit\n",
-        );
-        write_entry(
-            &flatpak.join("stream"),
-            "# https://cdn.example/new\ntitle=Blue Lock Episode 9\nduration=1400.0\nposition=900.0\nreason=quit\n",
-        );
-        write_entry(
-            &flatpak.join("other"),
-            "# https://cdn.example/o\ntitle=Blue Lock Episode 10\nduration=\nposition=\nreason=eof\n",
-        );
-        let older = fixed_mtime();
-        let newer = older + Duration::from_secs(60);
-        set_mtime(&native.join("stream"), older);
-        set_mtime(&flatpak.join("stream"), newer);
-        set_mtime(&flatpak.join("other"), older);
-        let tracked_roots = vec![root.to_string_lossy().into_owned()];
-
-        // Whichever directory is read first, the newer entry must win.
-        for dirs in [[flatpak.clone(), native.clone()], [native, flatpak]] {
-            let scan = scan_script_log_full(&dirs, &resolve_roots(&tracked_roots, None), None);
-            check_scan(&scan, &root);
-        }
-    }
-
-    #[test]
-    fn scan_drops_a_redirect_stream_entry_and_skips_a_malformed_one_without_aborting() {
-        let dir = tempdir().unwrap();
-        let log_dir = dir.path().join("mpv-log");
-        write_entry(
-            &log_dir.join("redirect"),
-            "# https://cdn.example/r\ntitle=Blue Lock Episode 1\nduration=1400.0\nposition=900.0\nreason=redirect\n",
-        );
-        write_entry(
-            &log_dir.join("malformed"),
-            "# https://cdn.example/m\ntitle=Blue Lock Episode 2\nduration=1400.0\nposition=abc\nreason=quit\n",
-        );
-        write_entry(
-            &log_dir.join("good"),
-            "# https://cdn.example/g\ntitle=Blue Lock Episode 3\nduration=1400.0\nposition=60.0\nreason=quit\n",
-        );
-
-        let scan = scan_script_log_full(&[log_dir], &[], None);
-
-        assert_eq!(
-            scan.streams
-                .iter()
-                .map(|e| (e.title.clone().unwrap(), e.position))
-                .collect::<Vec<_>>(),
-            vec![("Blue Lock Episode 3".to_string(), Some(60.0))]
-        );
-    }
-
-    #[test]
-    fn scan_streams_with_equal_mtimes_pick_the_same_entry_whichever_dir_is_read_first() {
-        let dir = tempdir().unwrap();
-        let native = dir.path().join("native-log");
-        let flatpak = dir.path().join("flatpak-log");
-        write_entry(
-            &native.join("stream"),
-            "# https://cdn.example/a\ntitle=Blue Lock Episode 9\nduration=1400.0\nposition=100.0\nreason=quit\n",
-        );
-        write_entry(
-            &flatpak.join("stream"),
-            "# https://cdn.example/b\ntitle=Blue Lock Episode 9\nduration=1400.0\nposition=900.0\nreason=quit\n",
-        );
-        set_mtime(&native.join("stream"), fixed_mtime());
-        set_mtime(&flatpak.join("stream"), fixed_mtime());
-
-        let positions: Vec<Vec<Option<f64>>> =
-            [[native.clone(), flatpak.clone()], [flatpak, native]]
-                .iter()
-                .map(|dirs| {
-                    scan_script_log_full(dirs, &[], None)
-                        .streams
-                        .iter()
-                        .map(|e| e.position)
-                        .collect()
-                })
-                .collect();
-
-        assert_eq!(positions[0], positions[1]);
-    }
-
-    fn check_scan(scan: &ScriptLogScan, root: &Path) {
-        assert_eq!(
-            scan.files
-                .values()
-                .map(|e| e.source_path.clone())
-                .collect::<Vec<_>>(),
-            vec![root.join("Show").join("ep01.mkv")]
-        );
-        assert_eq!(
-            scan.streams
-                .iter()
-                .map(|e| (e.title.clone().unwrap(), e.position, e.source_path.clone()))
-                .collect::<Vec<_>>(),
-            vec![
-                (
-                    "Blue Lock Episode 10".to_string(),
-                    None,
-                    PathBuf::from("https://cdn.example/o")
-                ),
-                (
-                    "Blue Lock Episode 9".to_string(),
-                    Some(900.0),
-                    PathBuf::from("https://cdn.example/new")
-                ),
-            ]
-        );
+        assert_eq!(mpv_log_dirs(Some(&home)), want);
     }
 }
