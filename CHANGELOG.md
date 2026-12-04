@@ -2,7 +2,7 @@
 
 All notable changes to Tsuzuki are documented here.
 
-## [Unreleased]
+## [v0.3.0]
 
 - Smaller binary (about 2 MB less) and faster builds: filename parsing no longer pulls in `regex`.
 - `sync` and `update` now use the system `curl` instead of a built-in HTTP client (smaller, pure-Rust build). A missing `curl` is reported up front; `sync login` checks before opening the browser.
