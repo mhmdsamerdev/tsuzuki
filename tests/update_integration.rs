@@ -1,5 +1,8 @@
 //! Real-binary tests for `tsuzuki update`; the install spawn (`curl ... | sh`) is untested.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::path::Path;
 use std::process::Command;
 
@@ -20,7 +23,7 @@ fn run(home: &Path, args: &[&str]) -> std::process::Output {
 #[test]
 fn update_help_describes_the_command() {
     // clap short-circuits --help before any dispatch or network code runs.
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let output = run(home, &["update", "--help"]);
@@ -35,7 +38,7 @@ fn update_help_describes_the_command() {
 #[test]
 #[ignore = "hits the real GitHub API"]
 fn update_check_against_real_github() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let output = run(home, &["update"]);

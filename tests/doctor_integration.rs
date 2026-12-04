@@ -1,5 +1,8 @@
 //! Real-binary tests for `tsuzuki doctor`. mpv-target checks live in `mpv_target_integration.rs`.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -37,7 +40,7 @@ fn run(home: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn doctor_reports_an_orphaned_record_then_clears_the_orphan() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root = home.join("Anime");
@@ -134,7 +137,7 @@ updated_at = 1
 #[test]
 fn doctor_forget_orphans_without_fix_is_rejected_by_the_cli() {
     // clap's `requires = "fix"` rejects this before doctor's own logic runs.
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let doctor = run(home, &["doctor", "--forget-orphans"]);
@@ -152,7 +155,7 @@ fn doctor_forget_orphans_without_fix_is_rejected_by_the_cli() {
 #[test]
 fn doctor_prints_the_local_version_banner_first_with_no_network_involved() {
     // The banner is the compiled-in version, never a network lookup.
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let doctor = run(home, &["doctor"]);
@@ -205,7 +208,7 @@ fn home_with_a_script_log_entry(home: &Path, offset_seconds: i64) -> std::path::
 
 #[test]
 fn doctor_warns_about_a_future_dated_entry_without_touching_state() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     home_with_a_script_log_entry(home, 86_400);
 
@@ -229,7 +232,7 @@ fn doctor_warns_about_a_future_dated_entry_without_touching_state() {
 
 #[test]
 fn doctor_omits_timestamps_line_when_no_entry_is_in_the_future() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     home_with_a_script_log_entry(home, -60);
 
@@ -243,10 +246,10 @@ fn doctor_omits_timestamps_line_when_no_entry_is_in_the_future() {
 /// `~/storage/ep01.mkv`, and a fake `flatpak` answering `access` for any path
 /// containing `storage` and `read-only` for everything else.
 #[cfg(unix)]
-fn flatpak_home_with_a_symlinked_episode(access: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+fn flatpak_home_with_a_symlinked_episode(access: &str) -> (testutil::TempDir, std::path::PathBuf) {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = testutil::tempdir().unwrap();
     let home = fs::canonicalize(dir.path()).unwrap().join("home");
     let bin = home.join("bin");
     fs::create_dir_all(&bin).unwrap();

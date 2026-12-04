@@ -649,10 +649,10 @@ fn apply_completion_advance(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use crate::testutil::tempdir;
     use std::fs;
     use std::path::PathBuf;
     use std::time::Duration;
-    use tempfile::tempdir;
 
     fn default_config(root: &Path) -> Config {
         let mut config = Config::default();

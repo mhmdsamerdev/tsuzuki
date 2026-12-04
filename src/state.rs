@@ -238,7 +238,7 @@ mod tests {
 
     #[test]
     fn read_missing_file_returns_empty_state_without_writing() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         assert!(!path.exists());
@@ -257,7 +257,7 @@ mod tests {
 
     #[test]
     fn write_then_read_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("tsuzuki").join("state.toml");
 
         let state = sample_state();
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn write_leaves_no_stray_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         write(&path, &sample_state()).unwrap();
@@ -288,7 +288,7 @@ mod tests {
     fn write_replaces_file_via_rename_not_in_place_mutation() {
         use std::os::unix::fs::MetadataExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         write(&path, &State::default()).unwrap();
@@ -305,7 +305,7 @@ mod tests {
 
     #[test]
     fn empty_state_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         write(&path, &State::default()).unwrap();
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn composite_key_keeps_same_named_series_under_different_roots_as_separate_records() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         let state = State {
@@ -370,7 +370,7 @@ current_path = "One Piece/Season 2/ep01.mkv"
 position_seconds = 340.5
 episode_number = 27
 "#;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         fs::write(&path, old_format).unwrap();
 
@@ -398,7 +398,7 @@ episode_number = 27
 
     #[test]
     fn resolve_root_arg_matches_across_tilde_and_absolute_forms() {
-        let home = tempfile::tempdir().unwrap();
+        let home = crate::testutil::tempdir().unwrap();
         fs::create_dir_all(home.path().join("Anime")).unwrap();
 
         let mut config = Config::default();
@@ -430,7 +430,7 @@ position_seconds = 340.5
 episode_number = 27
 updated_at = 1700000000
 "#;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         fs::write(&path, old_format).unwrap();
 
@@ -445,7 +445,7 @@ updated_at = 1700000000
 
     #[test]
     fn mal_links_round_trip_through_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         let mut state = sample_state();
@@ -505,7 +505,7 @@ updated_at = 1700000000
     #[test]
     fn atomic_write_with_unix_mode_sets_that_mode_on_the_final_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("token.toml");
 
         atomic_write(&path, b"secret", Some(0o600)).unwrap();
@@ -519,7 +519,7 @@ updated_at = 1700000000
 
     #[test]
     fn atomic_write_overwrites_existing_content_and_leaves_no_temp_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         fs::write(&path, b"old").unwrap();
 
@@ -535,7 +535,7 @@ updated_at = 1700000000
 
     #[test]
     fn atomic_write_when_rename_fails_returns_error_and_leaves_no_temp_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         // A non-empty directory at the target makes the final rename fail.
         fs::create_dir(&path).unwrap();
@@ -556,7 +556,7 @@ updated_at = 1700000000
     #[test]
     fn atomic_write_without_unix_mode_creates_owner_only_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
 
         atomic_write(&path, b"x", None).unwrap();
@@ -569,7 +569,7 @@ updated_at = 1700000000
 
     #[test]
     fn atomic_write_creates_missing_parent_directories() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("a").join("b").join("state.toml");
 
         atomic_write(&path, b"deep", None).unwrap();
@@ -579,7 +579,7 @@ updated_at = 1700000000
 
     #[test]
     fn atomic_write_concurrent_writers_all_succeed_and_leave_one_whole_file() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         let contents: Vec<String> = (0..8).map(|i| format!("writer-{i}")).collect();
 
@@ -610,7 +610,7 @@ updated_at = 1700000000
     #[test]
     fn atomic_write_when_directory_is_read_only_errors_and_leaves_existing_file() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         fs::write(&path, b"old").unwrap();
         fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
@@ -631,7 +631,7 @@ updated_at = 1700000000
 
     #[test]
     fn open_temp_skips_stale_files_and_takes_the_next_free_name() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let pid = std::process::id();
         for n in [5, 6] {
             fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
@@ -648,7 +648,7 @@ updated_at = 1700000000
 
     #[test]
     fn open_temp_gives_up_after_sixteen_stale_names_with_already_exists() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let pid = std::process::id();
         for n in 5..21 {
             fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
@@ -661,7 +661,7 @@ updated_at = 1700000000
 
     #[test]
     fn open_temp_uses_the_sixteenth_name_when_only_fifteen_are_stale() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let pid = std::process::id();
         for n in 5..20 {
             fs::write(dir.path().join(format!(".s.tmp.{pid}.{n}")), b"stale").unwrap();
@@ -674,7 +674,7 @@ updated_at = 1700000000
 
     #[test]
     fn open_temp_missing_directory_returns_not_found_without_retrying() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let err = open_temp(&dir.path().join("nope"), "s", 0).unwrap_err();
 
@@ -683,7 +683,7 @@ updated_at = 1700000000
 
     #[test]
     fn state_round_trips_dropped_status_and_mal_episode_awareness() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         let mut state = sample_state();
         state.series[0].status = Status::Dropped;
@@ -697,7 +697,7 @@ updated_at = 1700000000
 
     #[test]
     fn state_round_trips_completed_status_as_snake_case() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         let mut state = sample_state();
         state.series[0].status = Status::Completed;
@@ -713,7 +713,7 @@ updated_at = 1700000000
 
     #[test]
     fn a_mal_link_without_total_episodes_reads_as_none_and_none_is_not_written() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("state.toml");
         fs::write(
             &path,

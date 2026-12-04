@@ -1,5 +1,8 @@
 //! What a brand-new user sees: zero-state hints and setup guidance, against the real binary.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -46,7 +49,7 @@ fn make_root(home: &Path, series: &[&str]) -> std::path::PathBuf {
 
 #[test]
 fn start_with_no_tracked_roots_hints_at_add() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     bypass_real_mpv(h.path());
 
     let o = run(h.path(), &["start"]);
@@ -57,7 +60,7 @@ fn start_with_no_tracked_roots_hints_at_add() {
 
 #[test]
 fn start_with_an_empty_tracked_root_does_not_hint_at_add() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     bypass_real_mpv(h.path());
     let root = make_root(h.path(), &[]);
     assert!(
@@ -74,7 +77,7 @@ fn start_with_an_empty_tracked_root_does_not_hint_at_add() {
 
 #[test]
 fn status_with_no_tracked_roots_hints_at_add_not_start() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["status"]);
 
@@ -84,7 +87,7 @@ fn status_with_no_tracked_roots_hints_at_add_not_start() {
 
 #[test]
 fn list_with_no_tracked_roots_says_no_folders() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["list"]);
 
@@ -94,7 +97,7 @@ fn list_with_no_tracked_roots_says_no_folders() {
 
 #[test]
 fn list_with_an_empty_tracked_root_says_no_series_found() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     let root = make_root(h.path(), &[]);
     assert!(
         run(h.path(), &["add", root.to_str().unwrap()])
@@ -110,7 +113,7 @@ fn list_with_an_empty_tracked_root_says_no_series_found() {
 
 #[test]
 fn add_reports_series_count_and_next_step() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     let root = make_root(h.path(), &["Bleach", "Monster"]);
     let r = root.to_str().unwrap();
 
@@ -122,7 +125,7 @@ fn add_reports_series_count_and_next_step() {
 
 #[test]
 fn add_of_a_folder_with_no_subfolders_says_no_series_found() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     let root = make_root(h.path(), &[]);
     let r = root.to_str().unwrap();
 
@@ -136,7 +139,7 @@ fn add_of_a_folder_with_no_subfolders_says_no_series_found() {
 
 #[test]
 fn add_ani_cli_hints_at_doctor() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["add", "ani-cli"]);
 
@@ -146,7 +149,7 @@ fn add_ani_cli_hints_at_doctor() {
 
 #[test]
 fn pause_unknown_series_points_at_list() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["pause", "Nope"]);
 
@@ -159,7 +162,7 @@ fn pause_unknown_series_points_at_list() {
 
 #[test]
 fn drop_never_started_series_names_the_series() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     let root = make_root(h.path(), &["Bleach"]);
     assert!(
         run(h.path(), &["add", root.to_str().unwrap()])
@@ -178,7 +181,7 @@ fn drop_never_started_series_names_the_series() {
 
 #[test]
 fn bare_exclude_with_no_roots_hints_at_add_without_jargon() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["exclude"]);
 
@@ -191,7 +194,7 @@ fn bare_exclude_with_no_roots_hints_at_add_without_jargon() {
 
 #[test]
 fn doctor_without_a_mal_login_does_not_count_it_as_an_issue() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     bypass_real_mpv(h.path());
     let root = make_root(h.path(), &["Bleach"]);
     assert!(
@@ -219,7 +222,7 @@ fn doctor_without_a_mal_login_does_not_count_it_as_an_issue() {
 
 #[test]
 fn doctor_fix_without_mpv_says_nothing_could_be_fixed() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
     let o = Command::new(env!("CARGO_BIN_EXE_tsuzuki"))
         .args(["doctor", "--fix"])
         .env("HOME", h.path())
@@ -238,7 +241,7 @@ fn doctor_fix_without_mpv_says_nothing_could_be_fixed() {
 
 #[test]
 fn help_lists_the_setup_order() {
-    let h = tempfile::tempdir().unwrap();
+    let h = testutil::tempdir().unwrap();
 
     let o = run(h.path(), &["--help"]);
 

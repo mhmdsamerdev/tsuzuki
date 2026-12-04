@@ -258,7 +258,7 @@ mod tests {
 
     #[test]
     fn read_missing_file_writes_and_returns_defaults() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("tsuzuki").join("config.toml");
 
         assert!(!path.exists());
@@ -272,7 +272,7 @@ mod tests {
 
     #[test]
     fn write_then_read_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
         let mut config = Config::default();
@@ -288,7 +288,7 @@ mod tests {
     fn write_fails_gracefully_when_parent_path_is_occupied_by_a_file() {
         // A failed write returns `Err` rather than panicking, and
         // `create_dir_all` failing means the colliding file is never touched.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let occupied = dir.path().join("not-a-directory");
         fs::write(&occupied, b"unrelated file, blocks the parent dir").unwrap();
         let config_path = occupied.join("config.toml");
@@ -304,7 +304,7 @@ mod tests {
 
     #[test]
     fn video_extensions_with_leading_dots_are_normalized_on_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
         let mut config = Config::default();
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn dotted_and_bare_video_extensions_normalize_to_the_same_result() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let dotted_path = dir.path().join("dotted.toml");
         let mut dotted = Config::default();
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn ani_cli_settings_round_trip_through_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = Config {
             ani_cli: AniCli {
@@ -412,7 +412,7 @@ mod tests {
 
     #[test]
     fn sync_exclusions_round_trip_through_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
         let mut config = Config::default();
@@ -445,7 +445,7 @@ mod tests {
 
     #[test]
     fn exclusions_round_trip_through_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
 
         let mut config = Config::default();
@@ -471,7 +471,7 @@ mod tests {
     fn missing_video_extensions_key_defaults_to_the_documented_list_not_empty() {
         // A missing `video_extensions` must give the default list, not an empty one
         // (which would match zero video files).
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -495,7 +495,7 @@ paths = ["~/Anime"]
     fn missing_thresholds_table_and_missing_individual_threshold_keys_both_default_correctly() {
         // Covers both layers: `[thresholds]` table absent (config_a), and table
         // present but missing keys (config_b). A bare `#[serde(default)]` gives `0`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let path_a = dir.path().join("no_thresholds_table.toml");
         fs::write(&path_a, "[roots]\npaths = []\n").unwrap();
@@ -532,7 +532,7 @@ paths = []
     #[test]
     fn missing_exclusions_key_defaults_to_empty_on_read() {
         // A config without an `[[exclusions]]` section must read cleanly.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -560,7 +560,7 @@ client_id = ""
 
     #[test]
     fn empty_mpv_table_defaults_to_auto_with_no_custom_keys() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -589,7 +589,7 @@ client_id = ""
 
     #[test]
     fn old_config_ignores_watch_later_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -624,7 +624,7 @@ client_id = ""
     }
 
     fn read_mpv_table(table: &str) -> io::Result<Mpv> {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(&path, format!("[mpv]\n{table}")).unwrap();
         read(&path).map(|c| c.mpv)
@@ -656,7 +656,7 @@ client_id = ""
 
     #[test]
     fn custom_mpv_keys_round_trip_through_write_and_read() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let config = Config {
             mpv: Mpv {
@@ -674,7 +674,7 @@ client_id = ""
     #[test]
     fn missing_redirect_port_key_defaults_to_8734_not_zero() {
         // A missing `redirect_port` must default to 8734; a bare `#[serde(default)]` gives `0`.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,
@@ -703,7 +703,7 @@ client_id = ""
     #[test]
     fn missing_fuzzy_match_threshold_key_defaults_to_zero_point_eight_not_zero() {
         // A bare `#[serde(default)]` would give `0.0`, suggesting any candidate.
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         fs::write(
             &path,

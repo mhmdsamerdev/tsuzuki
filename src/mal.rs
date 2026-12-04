@@ -918,7 +918,7 @@ mod tests {
 
     #[test]
     fn write_then_read_token_round_trips() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let token = TokenRecord {
             access_token: "fake-access-token-not-real".to_string(),
@@ -932,7 +932,7 @@ mod tests {
 
     #[test]
     fn read_missing_token_file_returns_none_not_an_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         assert_eq!(read_token(&path).unwrap(), None);
     }
@@ -941,7 +941,7 @@ mod tests {
     #[test]
     fn write_token_sets_0600_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         write_token(
             &path,
@@ -959,7 +959,7 @@ mod tests {
 
     #[test]
     fn write_leaves_no_stray_temp_files() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         write_token(
             &path,
@@ -978,7 +978,7 @@ mod tests {
     #[test]
     fn write_replaces_via_rename_not_in_place_mutation() {
         use std::os::unix::fs::MetadataExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let make = |suffix: &str| TokenRecord {
             access_token: format!("a-{suffix}"),
@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn not_configured_when_client_id_is_empty() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let client = FakeClient {
             response: Ok(HttpResponse {
@@ -1079,7 +1079,7 @@ mod tests {
 
     #[test]
     fn not_logged_in_when_no_token_file_exists() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let client = FakeClient {
             response: Ok(HttpResponse {
@@ -1093,7 +1093,7 @@ mod tests {
 
     #[test]
     fn valid_unexpired_token_needs_no_refresh_and_makes_no_network_call() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let now = 1_000;
         write_token(
@@ -1121,7 +1121,7 @@ mod tests {
 
     #[test]
     fn expiring_token_triggers_refresh_and_persists_the_new_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let now = 1_000;
         write_token(
@@ -1154,7 +1154,7 @@ mod tests {
 
     #[test]
     fn rejected_refresh_is_distinguished_from_a_network_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let now = 1_000;
         write_token(
@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn transport_failure_is_a_network_error_not_a_rejection() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("mal_token.toml");
         let now = 1_000;
         write_token(
@@ -1298,7 +1298,7 @@ mod tests {
 
     #[test]
     fn data_call_with_stale_token_refreshes_retries_and_persists_the_new_pair() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let inner = StaleTokenClient::new("fresh", refresh_ok());
         let client = RefreshOn401Client::new(&inner, path.clone(), "client-id");
@@ -1316,7 +1316,7 @@ mod tests {
 
     #[test]
     fn later_calls_reuse_the_refreshed_token_without_another_refresh() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let inner = StaleTokenClient::new("fresh", refresh_ok());
         let client = RefreshOn401Client::new(&inner, path, "client-id");
@@ -1334,7 +1334,7 @@ mod tests {
 
     #[test]
     fn rejected_refresh_returns_the_401_and_leaves_the_stored_token_untouched() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let inner = StaleTokenClient::new(
             "fresh",
@@ -1368,7 +1368,7 @@ mod tests {
 
     #[test]
     fn transport_failure_during_401_refresh_is_an_error_not_a_dead_token() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let inner = StaleTokenClient::new("fresh", Err("connection failed".to_string()));
         let client = RefreshOn401Client::new(&inner, path.clone(), "client-id");
@@ -1382,7 +1382,7 @@ mod tests {
 
     #[test]
     fn still_unauthorized_after_a_refresh_is_returned_without_a_second_refresh() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let inner = StaleTokenClient::new("never-issued", refresh_ok());
         let client = RefreshOn401Client::new(&inner, path, "client-id");
@@ -1416,7 +1416,7 @@ mod tests {
                 unreachable!()
             }
         }
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = stale_token_file(dir.path());
         let client = RefreshOn401Client::new(&Forbidden, path, "client-id");
 

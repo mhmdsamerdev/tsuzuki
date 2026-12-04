@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn resume_playback_of_a_nonexistent_program_returns_an_error_not_a_panic() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let target = custom_target("/definitely/does/not/exist/tsuzuki-fake-mpv", &[]);
         let launch = launch_of(target, dir.path().join("mpv-launch.log"));
         let err = resume_playback(&launch, Path::new("/x.mkv"), 0.0).unwrap_err();
@@ -272,7 +272,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_reports_an_invalid_episode_message() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (run, log) = run_fake(
             dir.path(),
@@ -290,7 +290,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_reports_a_failed_exit_without_a_marker() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (run, _) = run_fake(dir.path(), "echo 'Episode not released!' >&2; exit 1", WAIT);
 
@@ -303,7 +303,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_reports_a_clean_exit_as_finished() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (run, _) = run_fake(dir.path(), "exit 0", WAIT);
 
@@ -313,7 +313,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_returns_playing_while_ani_cli_is_still_running() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let release = dir.path().join("release");
         let done = dir.path().join("done");
         let body = format!(
@@ -338,7 +338,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_times_out_on_a_silent_ani_cli_that_keeps_running() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (run, _) = run_fake(dir.path(), "sleep 2", Duration::from_millis(100));
 
@@ -348,7 +348,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_logs_the_command_line_then_ani_clis_output() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (_, log) = run_fake(dir.path(), "echo out; echo err >&2", WAIT);
 
@@ -361,7 +361,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_ani_cli_gives_ani_cli_no_stdin() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let (run, log) = run_fake(
             dir.path(),
@@ -375,7 +375,7 @@ mod tests {
 
     #[test]
     fn start_ani_cli_of_a_nonexistent_program_returns_an_error_not_a_panic() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let err = start_ani_cli(
             Command::new("/definitely/does/not/exist/tsuzuki-fake-ani-cli"),
@@ -389,7 +389,7 @@ mod tests {
 
     #[test]
     fn start_ani_cli_with_an_unopenable_log_returns_an_error_before_running_it() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let blocking_file = dir.path().join("file");
         fs::write(&blocking_file, b"x").unwrap();
 
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn open_log_with_an_unopenable_path_yields_no_handles() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let blocking_file = dir.path().join("file");
         fs::write(&blocking_file, b"x").unwrap();
         let command = Command::new("mpv");
@@ -442,7 +442,7 @@ mod tests {
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let argv_out = dir.path().join("argv.txt");
         let fake_mpv = dir.path().join("mpv");
         fs::write(

@@ -1,6 +1,9 @@
 //! Real-binary tests that a script-log-only `eof` completes the series, using the real log-directory resolution.
 //! Includes the Flatpak `io.mpv.Mpv` case, where `XDG_DATA_HOME` is remapped to `~/.var/app/io.mpv.Mpv/data`.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -21,7 +24,7 @@ fn run(home: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn eof_entry_completes_the_last_episode_of_an_in_progress_record() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Monster");
@@ -93,7 +96,7 @@ updated_at = 1700000000
 
 #[test]
 fn an_entry_only_at_the_flatpak_remapped_path_is_still_found() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Monster");
@@ -146,7 +149,7 @@ fn an_entry_only_at_the_flatpak_remapped_path_is_still_found() {
 #[cfg(unix)]
 #[test]
 fn quit_entry_through_a_symlinked_season_inside_a_real_series_folder_is_recorded() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // `Anime/Lupin` is a real folder; its season folder is a symlink to storage.
@@ -195,7 +198,7 @@ fn quit_entry_through_a_symlinked_season_inside_a_real_series_folder_is_recorded
 #[cfg(unix)]
 #[test]
 fn quit_entry_through_a_symlinked_episode_file_is_recorded() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let storage = home.join("storage");
@@ -244,7 +247,7 @@ fn quit_entry_through_a_symlinked_episode_file_is_recorded() {
 
 #[test]
 fn quit_near_the_end_of_the_final_episode_after_an_earlier_mid_episode_stop_completes_the_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Lupin");

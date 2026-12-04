@@ -384,7 +384,7 @@ mod tests {
 
     #[test]
     fn read_history_of_a_missing_file_is_a_not_found_error() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
 
         let err = read_history(&dir.path().join("ani-hsts")).unwrap_err();
 
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn read_history_parses_the_file_contents() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let path = dir.path().join("ani-hsts");
         std::fs::write(&path, "9\tblue-lock-964\tBlue Lock\n").unwrap();
 

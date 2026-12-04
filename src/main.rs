@@ -18,6 +18,8 @@ mod series;
 mod state;
 mod sync;
 mod target;
+#[cfg(test)]
+mod testutil;
 mod update;
 
 use std::ops::ControlFlow;
@@ -1903,9 +1905,9 @@ fn update_command() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::tempdir;
     use std::fs;
     use std::time::{Duration, Instant};
-    use tempfile::tempdir;
 
     #[test]
     fn start_verb_matches_each_status() {

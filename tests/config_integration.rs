@@ -1,5 +1,8 @@
 //! Real-binary tests for `tsuzuki config`; `edit` runs a non-interactive `$EDITOR`.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -18,7 +21,7 @@ fn base_command(home: &Path) -> Command {
 
 #[test]
 fn bare_config_shows_the_real_path_resolved_defaults_and_edit_hint() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let output = base_command(home).arg("config").output().unwrap();
@@ -51,7 +54,7 @@ fn bare_config_shows_the_real_path_resolved_defaults_and_edit_hint() {
 
 #[test]
 fn edit_without_editor_set_fails_clearly() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let output = base_command(home)
@@ -70,7 +73,7 @@ fn edit_without_editor_set_fails_clearly() {
 
 #[test]
 fn edit_with_a_noop_editor_saves_and_persists_across_separate_invocations() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // `true` is a no-op editor that leaves the file untouched.
@@ -95,7 +98,7 @@ fn edit_with_a_noop_editor_saves_and_persists_across_separate_invocations() {
 
 #[test]
 fn edit_that_leaves_invalid_toml_behind_is_caught_immediately() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // Create config.toml first so the editor has something to overwrite.
@@ -139,7 +142,7 @@ fn config_text(home: &Path) -> String {
 
 #[test]
 fn add_ani_cli_enables_the_source_without_tracking_a_root() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let output = base_command(home)
@@ -159,7 +162,7 @@ fn add_ani_cli_enables_the_source_without_tracking_a_root() {
 
 #[test]
 fn add_ani_cli_twice_reports_already_tracked_and_leaves_config_unchanged() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     base_command(home)
         .args(["add", "ani-cli"])
@@ -182,9 +185,9 @@ fn add_ani_cli_twice_reports_already_tracked_and_leaves_config_unchanged() {
 
 #[test]
 fn add_dot_slash_ani_cli_tracks_a_folder_of_that_name_not_the_source() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
-    let cwd_dir = tempfile::tempdir().unwrap();
+    let cwd_dir = testutil::tempdir().unwrap();
     fs::create_dir(cwd_dir.path().join("ani-cli")).unwrap();
 
     let output = base_command(home)

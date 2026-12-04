@@ -235,9 +235,9 @@ fn is_video_file(path: &Path, video_extensions: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::tempdir;
     use std::fs::{self as std_fs, File};
     use std::time::Duration;
-    use tempfile::tempdir;
 
     fn touch(path: &Path) {
         if let Some(parent) = path.parent() {

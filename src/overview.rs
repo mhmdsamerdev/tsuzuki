@@ -402,8 +402,8 @@ mod tests {
     #[test]
     fn all_series_enumerates_across_tracked_roots_and_cross_references_state() {
         use crate::state::SeriesRecord;
+        use crate::testutil::tempdir;
         use std::fs;
-        use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
         let root = dir.path().join("Anime");
@@ -447,8 +447,8 @@ mod tests {
     fn a_nested_tracked_root_does_not_also_appear_as_a_series_of_its_parent_root() {
         // With `Anime` and `Anime/Rewatches` both tracked, `Rewatches` is a
         // root, not a series of `Anime`.
+        use crate::testutil::tempdir;
         use std::fs;
-        use tempfile::tempdir;
 
         let dir = tempdir().unwrap();
         let anime_root = dir.path().join("Anime");

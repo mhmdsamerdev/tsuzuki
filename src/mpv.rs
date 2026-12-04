@@ -496,7 +496,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_detection_finds_an_executable_mpv_on_path() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         executable(&dir.path().join("mpv"));
         assert!(native_mpv_on(dir.path().as_os_str()));
     }
@@ -505,7 +505,7 @@ mod tests {
     #[test]
     fn native_detection_ignores_a_non_executable_mpv() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let mpv = dir.path().join("mpv");
         fs::write(&mpv, b"not a binary").unwrap();
         fs::set_permissions(&mpv, fs::Permissions::from_mode(0o644)).unwrap();
@@ -515,7 +515,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_detection_ignores_an_mpv_that_links_to_the_snap_launcher() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let launcher_dir = dir.path().join("usr-bin");
         fs::create_dir(&launcher_dir).unwrap();
         executable(&launcher_dir.join("snap"));
@@ -529,7 +529,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn native_detection_skips_snap_bin_but_still_finds_a_later_native_mpv() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         executable(&dir.path().join("mpv"));
         let path_var = std::env::join_paths([Path::new("/snap/bin"), dir.path()]).unwrap();
         assert!(native_mpv_on(&path_var));
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn flatpak_detection_needs_a_system_or_user_install_dir_and_the_flatpak_cli() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let system = dir.path().join("system");
         let home = dir.path().join("home");
         let bin = dir.path().join("bin");
@@ -600,7 +600,7 @@ mod tests {
 
     #[test]
     fn require_script_accepts_any_script_with_content_even_a_differing_one() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let script = dir.path().join("tsuzuki.lua");
         for contents in ["-- an older tsuzuki.lua\n", "x"] {
             fs::write(&script, contents).unwrap();
@@ -613,7 +613,7 @@ mod tests {
 
     #[test]
     fn require_script_rejects_a_missing_empty_or_whitespace_only_script() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let script = dir.path().join("tsuzuki.lua");
         let target = target_with_script(Kind::Flatpak, Some(script.clone()));
         let expected = Err(ScriptError::NotInstalled {
@@ -630,7 +630,7 @@ mod tests {
 
     #[test]
     fn require_script_rejects_a_directory_in_place_of_the_script() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let script = dir.path().join("tsuzuki.lua");
         fs::create_dir(&script).unwrap();
         assert_eq!(

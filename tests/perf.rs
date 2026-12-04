@@ -6,6 +6,9 @@
 //! Cold: `sudo -v && cargo test --release --test perf perf_cold -- --ignored --nocapture`
 //! (the cold test drops the OS caches through `sudo -n`).
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -232,13 +235,13 @@ fn cold_median_time(home: &Path, args: &[&str], code: i32) -> Duration {
 
 /// The large library under the project's target dir: a real disk, unlike
 /// `/tmp` (tmpfs), so dropped caches make the next run truly cold.
-fn large_library_fixture() -> tempfile::TempDir {
+fn large_library_fixture() -> testutil::TempDir {
     if cfg!(debug_assertions) {
         panic!("debug timings are meaningless; run with --release");
     }
     let base = Path::new(env!("CARGO_TARGET_TMPDIR"));
     fs::create_dir_all(base).unwrap();
-    let home_dir = tempfile::tempdir_in(base).unwrap();
+    let home_dir = testutil::tempdir_in(base).unwrap();
     let home = home_dir.path();
     large_library(home);
 

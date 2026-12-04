@@ -7,6 +7,9 @@
 //!   cargo test --test mal_sync_integration -- --ignored --nocapture
 //! ```
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -36,7 +39,7 @@ fn real_link_and_one_merge_direction_against_the_live_mal_api() {
         return;
     };
 
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // An unmatchable name, so exact-match auto-linking can't succeed and `sync link --mal-id` is what's tested.

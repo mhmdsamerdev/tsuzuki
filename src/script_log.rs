@@ -327,10 +327,10 @@ fn merge_streams_freshest_wins(entries: Vec<ScriptLogEntry>) -> Vec<ScriptLogEnt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::tempdir;
     use std::fs::{self as std_fs, File};
     use std::io::Write;
     use std::time::Duration;
-    use tempfile::tempdir;
 
     fn write_entry(path: &Path, contents: &str) {
         if let Some(parent) = path.parent() {

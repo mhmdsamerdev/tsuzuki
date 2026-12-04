@@ -24,9 +24,6 @@ tsuzuki-anitomy = { path = "vendor/anitomy", version = "0.1.0" }
 # Blocking HTTP client, so no async runtime. rustls with the system CA store.
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
 
-[dev-dependencies]
-tempfile = "3.27.0"
-
 # Profile used by cargo-dist builds
 [profile.dist]
 inherits = "release"

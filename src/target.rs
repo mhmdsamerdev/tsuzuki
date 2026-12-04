@@ -185,8 +185,8 @@ pub fn resolve_positional(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::tempdir;
     use std::fs;
-    use tempfile::tempdir;
 
     fn tracked_config(roots: &[&Path]) -> Config {
         let mut config = Config::default();

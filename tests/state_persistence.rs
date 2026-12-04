@@ -1,5 +1,8 @@
 //! Real-binary tests of `dirs`-based `config.toml`/`state.toml` path resolution, which unit tests bypass with explicit paths.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -20,7 +23,7 @@ fn run(home: &Path, args: &[&str]) -> std::process::Output {
 
 #[test]
 fn resume_persists_state_toml_to_the_real_xdg_data_path_with_episode_and_timestamp_shown() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Monster");
@@ -118,7 +121,7 @@ fn resume_persists_state_toml_to_the_real_xdg_data_path_with_episode_and_timesta
 #[test]
 fn list_and_status_read_back_the_same_real_persisted_state() {
     // A second process reads back what `resume` wrote.
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Monster");
@@ -164,7 +167,7 @@ fn list_and_status_read_back_the_same_real_persisted_state() {
 
 #[test]
 fn resume_after_the_saved_episode_moved_warns_and_resets_the_record_to_the_first_episode() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let series_dir = home.join("Anime").join("Ajin");

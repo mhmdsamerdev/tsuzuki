@@ -1,5 +1,8 @@
 //! Multi-command user sessions against the real binary, with hand-made mpv files and no network.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -159,7 +162,7 @@ fn age_earlier_entries(home: &Path) {
 
 #[test]
 fn first_time_onboarding_add_list_and_start_a_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -231,7 +234,7 @@ fn first_time_onboarding_add_list_and_start_a_series() {
 
 #[test]
 fn natural_sort_orders_seasons_anitomy_only_annotates_and_a_binge_chain_resolves_and_completes() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -323,7 +326,7 @@ fn natural_sort_orders_seasons_anitomy_only_annotates_and_a_binge_chain_resolves
 
 #[test]
 fn exclusion_workflow_suggest_confirm_removes_from_order_and_is_idempotent() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -389,7 +392,7 @@ fn exclusion_workflow_suggest_confirm_removes_from_order_and_is_idempotent() {
 
 #[test]
 fn pause_drop_lifecycle_list_grouping_and_invalid_transition_is_rejected() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -454,7 +457,7 @@ fn pause_drop_lifecycle_list_grouping_and_invalid_transition_is_rejected() {
 
 #[test]
 fn multi_root_disambiguation_for_pause_is_explicit_and_never_mutates_on_ambiguity() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root_a = home.join("Anime");
@@ -510,7 +513,7 @@ fn multi_root_disambiguation_for_pause_is_explicit_and_never_mutates_on_ambiguit
 
 #[test]
 fn doctor_detects_and_forgets_a_real_orphaned_record() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -575,7 +578,7 @@ fn doctor_detects_and_forgets_a_real_orphaned_record() {
 
 #[test]
 fn config_show_and_edit_round_trip_including_a_broken_edit() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // Any config-touching command creates config.toml with defaults.
@@ -659,7 +662,7 @@ fn config_show_and_edit_round_trip_including_a_broken_edit() {
 
 #[test]
 fn freshest_log_entry_for_a_file_wins_and_a_stale_entry_never_reappears_as_new_activity() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -703,7 +706,7 @@ fn freshest_log_entry_for_a_file_wins_and_a_stale_entry_never_reappears_as_new_a
 
 #[test]
 fn a_noise_level_reading_never_overwrites_a_real_saved_position() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -734,7 +737,7 @@ fn a_noise_level_reading_never_overwrites_a_real_saved_position() {
 
 #[test]
 fn forward_scan_never_reactivates_a_paused_series_from_an_earlier_bookmark() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -775,7 +778,7 @@ fn forward_scan_never_reactivates_a_paused_series_from_an_earlier_bookmark() {
 fn a_symlinked_series_folder_is_tracked_exactly_like_a_real_one() {
     use std::os::unix::fs::symlink;
 
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -812,7 +815,7 @@ fn a_symlinked_series_folder_is_tracked_exactly_like_a_real_one() {
 
 #[test]
 fn non_tty_bare_resume_with_multiple_in_progress_series_lists_and_never_hangs() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -848,7 +851,7 @@ fn non_tty_bare_resume_with_multiple_in_progress_series_lists_and_never_hangs() 
 
 #[test]
 fn sync_without_a_prior_login_fails_cleanly_with_no_network_access() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -880,7 +883,7 @@ fn sync_without_a_prior_login_fails_cleanly_with_no_network_access() {
 
 #[test]
 fn paused_series_are_not_synced_and_need_no_mal_login() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -906,7 +909,7 @@ fn paused_series_are_not_synced_and_need_no_mal_login() {
 
 #[test]
 fn dropped_series_are_not_synced_but_completed_series_are() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -954,7 +957,7 @@ fn dropped_at_every_depth_is_never_synced() {
     // Dropped mid ep1; right after ep1 finished (cursor on ep2); mid last episode.
     let names = ["MidFirst", "AfterFirst", "MidLast"];
     for name in names {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let anime_root = home.join("Anime");
         let ep1 = anime_root.join(name).join("ep01.mkv");
@@ -996,7 +999,7 @@ fn dropped_at_every_depth_is_never_synced() {
 
 #[test]
 fn pause_and_drop_reject_a_completed_series_and_leave_state_unchanged() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -1025,7 +1028,7 @@ fn pause_and_drop_reject_a_completed_series_and_leave_state_unchanged() {
 
 #[test]
 fn orphaned_series_are_not_synced_and_their_state_is_preserved() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -1053,7 +1056,7 @@ fn orphaned_series_are_not_synced_and_their_state_is_preserved() {
 
 #[test]
 fn auto_pause_days_is_off_by_default_and_pauses_a_genuinely_idle_series_once_opted_in() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let anime_root = home.join("Anime");
@@ -1130,7 +1133,7 @@ fn count_status(home: &Path, status: &str) -> usize {
 
 #[test]
 fn pause_multiple_series_pauses_each_and_persists_both() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     start_series(home, &["Alpha", "Beta"]);
 
@@ -1148,7 +1151,7 @@ fn pause_multiple_series_pauses_each_and_persists_both() {
 
 #[test]
 fn drop_multiple_series_drops_each_and_persists_both() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     start_series(home, &["Alpha", "Beta"]);
 
@@ -1159,7 +1162,7 @@ fn drop_multiple_series_drops_each_and_persists_both() {
 
 #[test]
 fn pause_multiple_series_with_unknown_name_pauses_the_rest_and_exits_nonzero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     start_series(home, &["Alpha", "Beta"]);
 
@@ -1178,7 +1181,7 @@ fn pause_multiple_series_with_unknown_name_pauses_the_rest_and_exits_nonzero() {
 
 #[test]
 fn drop_multiple_series_with_never_started_one_drops_the_rest_and_exits_nonzero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let anime_root = start_series(home, &["Alpha", "Beta"]);
     touch(&anime_root.join("Fresh").join("ep01.mkv"));
@@ -1198,7 +1201,7 @@ fn drop_multiple_series_with_never_started_one_drops_the_rest_and_exits_nonzero(
 
 #[test]
 fn pause_multiple_series_with_dropped_one_rejects_only_that_one_and_keeps_its_position() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     start_series(home, &["Alpha", "Beta"]);
     run_ok(home, &["drop", "Alpha"]);
@@ -1225,7 +1228,7 @@ fn pause_multiple_series_with_dropped_one_rejects_only_that_one_and_keeps_its_po
 
 #[test]
 fn pause_multiple_series_ambiguous_name_is_not_mutated_while_others_proceed() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root_a = home.join("Anime");
     let root_b = home.join("MoreAnime");
@@ -1256,14 +1259,14 @@ fn pause_multiple_series_ambiguous_name_is_not_mutated_while_others_proceed() {
 
 #[test]
 fn pause_without_series_is_a_usage_error() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let out = run(home_dir.path(), &["pause"]);
     assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
 fn add_multiple_paths_tracks_each_as_typed_and_repeat_is_already_tracked() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let a = home.join("A");
     let b = home.join("B");
@@ -1293,7 +1296,7 @@ fn add_multiple_paths_tracks_each_as_typed_and_repeat_is_already_tracked() {
 
 #[test]
 fn add_multiple_paths_with_missing_one_adds_the_rest_and_exits_nonzero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let a = home.join("A");
     let b = home.join("B");
@@ -1325,7 +1328,7 @@ fn add_multiple_paths_with_missing_one_adds_the_rest_and_exits_nonzero() {
 
 #[test]
 fn exclude_multiple_paths_excludes_each_and_rejects_only_the_absolute_one() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let anime_root = home.join("Anime");
     for rel in ["Show/ova1.mkv", "Show/ova2.mkv", "Show/ep01.mkv"] {
@@ -1365,7 +1368,7 @@ fn exclude_multiple_paths_excludes_each_and_rejects_only_the_absolute_one() {
 
 #[test]
 fn exclude_without_paths_still_lists_candidates_and_never_mutates_config() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let anime_root = home.join("Anime");
     touch(&anime_root.join("Show").join("ep01.mkv"));
@@ -1402,7 +1405,7 @@ fn two_roots_with_series(home: &Path, anime: &[&str], shows: &[&str]) -> (String
 
 #[test]
 fn list_with_two_routes_tags_every_row_with_its_route() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     two_roots_with_series(home, &["Monster"], &["Frieren", "Monster"]);
 
@@ -1416,7 +1419,7 @@ fn list_with_two_routes_tags_every_row_with_its_route() {
 
 #[test]
 fn list_with_one_route_has_no_route_tags() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = home.join("Anime");
     touch(&root.join("Monster").join("ep01.mkv"));
@@ -1429,7 +1432,7 @@ fn list_with_one_route_has_no_route_tags() {
 
 #[test]
 fn non_tty_start_with_two_routes_groups_choices_under_route_headers() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     two_roots_with_series(home, &["Monster"], &["Frieren", "Monster"]);
 
@@ -1444,7 +1447,7 @@ fn non_tty_start_with_two_routes_groups_choices_under_route_headers() {
 
 #[test]
 fn non_tty_resume_with_two_routes_groups_in_progress_series_under_route_headers() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let (anime, shows) = two_roots_with_series(home, &["Monster"], &["Frieren"]);
     write_quit_entry(
@@ -1472,7 +1475,7 @@ fn non_tty_resume_with_two_routes_groups_in_progress_series_under_route_headers(
 
 #[test]
 fn non_tty_resume_labels_later_seasons_and_saved_positions_like_status() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = home.join("Anime");
     let jjk = root
@@ -1499,7 +1502,7 @@ fn non_tty_resume_labels_later_seasons_and_saved_positions_like_status() {
 
 #[test]
 fn list_shows_position_for_in_progress_and_paused_only() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = home.join("Anime");
     let files = [
@@ -1568,7 +1571,7 @@ const RESUME_TAIL: &str = "\nRun `tsuzuki resume <series>` to pick one.\n";
 
 #[test]
 fn start_with_root_folder_name_lists_only_that_root_without_route_tags() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(
         home,
@@ -1591,7 +1594,7 @@ fn start_with_root_folder_name_lists_only_that_root_without_route_tags() {
 
 #[test]
 fn start_without_argument_still_lists_every_root_under_headers() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(
         home,
@@ -1616,7 +1619,7 @@ fn start_without_argument_still_lists_every_root_under_headers() {
 
 #[test]
 fn start_root_flag_without_series_lists_only_that_root() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     let expected = format!("Available to start:\n\n  1. Bleach — Start (1 files)\n{START_TAIL}");
@@ -1630,7 +1633,7 @@ fn start_root_flag_without_series_lists_only_that_root() {
 
 #[test]
 fn start_root_flag_that_is_not_tracked_errors_and_writes_nothing() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("anime", &["Monster"])]);
     let before = snapshot(home);
@@ -1645,7 +1648,7 @@ fn start_root_flag_that_is_not_tracked_errors_and_writes_nothing() {
 
 #[test]
 fn start_with_root_folder_name_matches_a_root_stored_with_a_trailing_slash() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     touch(&home.join("re").join("Bleach").join("ep01.mkv"));
     run_ok(home, &["add", &format!("{}/", home.join("re").display())]);
@@ -1661,7 +1664,7 @@ fn start_with_root_folder_name_matches_a_root_stored_with_a_trailing_slash() {
 
 #[test]
 fn start_with_root_folder_name_is_case_sensitive() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("re", &["Bleach"])]);
 
@@ -1677,7 +1680,7 @@ fn start_with_root_folder_name_is_case_sensitive() {
 
 #[test]
 fn start_with_unknown_name_errors_without_listing_or_writing() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     let before = snapshot(home);
@@ -1698,7 +1701,7 @@ fn start_with_unknown_name_errors_without_listing_or_writing() {
 
 #[test]
 fn start_with_root_whose_every_series_is_in_progress_errors_nonzero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     watch(home, "e1", &roots[1], "Bleach", 300.0);
@@ -1714,7 +1717,7 @@ fn start_with_root_whose_every_series_is_in_progress_errors_nonzero() {
 
 #[test]
 fn start_with_root_that_has_no_series_errors_nonzero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("anime", &["Monster"]), ("empty", &[])]);
 
@@ -1727,7 +1730,7 @@ fn start_with_root_that_has_no_series_errors_nonzero() {
 
 #[test]
 fn start_without_argument_and_nothing_to_start_still_exits_zero() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("empty", &[])]);
 
@@ -1739,7 +1742,7 @@ fn start_without_argument_and_nothing_to_start_still_exits_zero() {
 
 #[test]
 fn start_with_series_name_and_no_root_of_that_name_still_plays_the_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let _ = library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     bypass_real_mpv(home);
@@ -1755,7 +1758,7 @@ fn start_with_series_name_and_no_root_of_that_name_still_plays_the_series() {
 
 #[test]
 fn start_with_series_and_root_flag_behaves_as_before() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("a", &["Monster"]), ("b", &["Monster"])]);
     bypass_real_mpv(home);
@@ -1771,7 +1774,7 @@ fn start_with_series_and_root_flag_behaves_as_before() {
 
 #[test]
 fn start_with_name_that_is_both_a_series_and_a_root_errors_and_runs_nothing() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["re", "Monster"]), ("re", &["Bleach"])]);
     bypass_real_mpv(home);
@@ -1806,7 +1809,7 @@ fn start_with_name_that_is_both_a_series_and_a_root_errors_and_runs_nothing() {
 
 #[test]
 fn resume_with_name_that_is_both_a_series_and_a_root_errors_with_resume_hints() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["re"]), ("re", &["Bleach"])]);
     let before = snapshot(home);
@@ -1827,7 +1830,7 @@ fn resume_with_name_that_is_both_a_series_and_a_root_errors_with_resume_hints() 
 
 #[test]
 fn start_with_folder_name_shared_by_two_roots_is_ambiguous_and_flag_resolves_it() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("a/anime", &["Monster"]), ("b/anime", &["Naruto"])]);
     let before = snapshot(home);
@@ -1854,7 +1857,7 @@ fn start_with_folder_name_shared_by_two_roots_is_ambiguous_and_flag_resolves_it(
 
 #[test]
 fn resume_with_root_folder_name_lists_only_that_roots_in_progress_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -1880,7 +1883,7 @@ fn resume_with_root_folder_name_lists_only_that_roots_in_progress_series() {
 
 #[test]
 fn resume_with_root_having_exactly_one_in_progress_series_plays_it_without_a_prompt() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -1902,7 +1905,7 @@ fn resume_with_root_having_exactly_one_in_progress_series_plays_it_without_a_pro
 
 #[test]
 fn resume_root_flag_without_series_scopes_to_that_root() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     watch(home, "e1", &roots[0], "Monster", 300.0);
@@ -1920,7 +1923,7 @@ fn resume_root_flag_without_series_scopes_to_that_root() {
 
 #[test]
 fn resume_with_root_having_nothing_in_progress_errors_and_never_falls_through_to_start() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(home, &[("anime", &["Monster"]), ("re", &["Bleach"])]);
     watch(home, "e1", &roots[0], "Monster", 300.0);
@@ -1936,7 +1939,7 @@ fn resume_with_root_having_nothing_in_progress_errors_and_never_falls_through_to
 
 #[test]
 fn resume_without_argument_and_nothing_in_progress_still_falls_through_to_start() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home, &[("anime", &["Monster"])]);
 
@@ -1962,7 +1965,7 @@ fn watched_single_file(home: &Path, name: &str, file: &str, position: f64) -> Pa
 
 #[test]
 fn season_two_episode_shows_season_in_status_list_and_resume() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_single_file(home, "Bakuman", "[Judas] Bakuman - S02E01.mkv", 224.0);
 
@@ -1979,7 +1982,7 @@ fn season_two_episode_shows_season_in_status_list_and_resume() {
 
 #[test]
 fn season_one_episode_output_is_unchanged() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_single_file(home, "Bakuman", "[Judas] Bakuman - S01E01.mkv", 224.0);
 
@@ -1992,7 +1995,7 @@ fn season_one_episode_output_is_unchanged() {
 
 #[test]
 fn resume_shows_episode_path_relative_to_series_folder_for_nested_season_dir() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_single_file(home, "Frieren", "Season 1/Frieren - 05.mkv", 750.0);
 
@@ -2004,7 +2007,7 @@ fn resume_shows_episode_path_relative_to_series_folder_for_nested_season_dir() {
 
 #[test]
 fn episode_without_a_detected_season_output_is_unchanged() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_single_file(home, "Bakuman", "[Judas] Bakuman - 01.mkv", 224.0);
 
@@ -2017,7 +2020,7 @@ fn episode_without_a_detected_season_output_is_unchanged() {
 
 #[test]
 fn start_and_resume_with_a_root_nested_in_another_root_treat_it_as_a_root_only() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -2048,7 +2051,7 @@ fn start_and_resume_with_a_root_nested_in_another_root_treat_it_as_a_root_only()
 
 #[test]
 fn pause_drop_and_exclude_with_a_root_nested_in_another_root_never_see_it_as_a_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -2086,7 +2089,7 @@ fn list_after_watching(home: &Path, path: &Path) -> String {
 
 #[test]
 fn exclude_inside_a_nested_root_is_rejected_and_works_through_the_nested_root() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -2121,7 +2124,7 @@ fn exclude_inside_a_nested_root_is_rejected_and_works_through_the_nested_root() 
 
 #[test]
 fn a_root_added_child_first_before_its_parent_lists_the_same_series_per_root() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let anime = home.join("anime");
     let rewatch = anime.join("rewatch");
@@ -2138,7 +2141,7 @@ fn a_root_added_child_first_before_its_parent_lists_the_same_series_per_root() {
 
 #[test]
 fn a_root_reached_through_a_symlink_or_trailing_slash_matches_mpv_paths_of_any_spelling() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let real = home.join("real");
     let link = home.join("link");
@@ -2152,7 +2155,7 @@ fn a_root_reached_through_a_symlink_or_trailing_slash_matches_mpv_paths_of_any_s
         expected
     );
 
-    let other_dir = tempfile::tempdir().unwrap();
+    let other_dir = testutil::tempdir().unwrap();
     let other = other_dir.path();
     let real = other.join("real");
     touch(&real.join("Monster/ep01.mkv"));
@@ -2163,7 +2166,7 @@ fn a_root_reached_through_a_symlink_or_trailing_slash_matches_mpv_paths_of_any_s
         expected
     );
 
-    let slash_dir = tempfile::tempdir().unwrap();
+    let slash_dir = testutil::tempdir().unwrap();
     let slash = slash_dir.path();
     touch(&slash.join("a/Monster/ep01.mkv"));
     run_ok(slash, &["add", &format!("{}/", slash.join("a").display())]);
@@ -2185,7 +2188,7 @@ fn list_after_script_eof(home: &Path, roots: &[String], played: &Path) -> String
 #[test]
 fn script_log_eof_completes_only_the_played_series_under_every_root_layout() {
     // Nested root: the finished file belongs to the nested root, not to a series named after it.
-    let nested_dir = tempfile::tempdir().unwrap();
+    let nested_dir = testutil::tempdir().unwrap();
     let home = nested_dir.path();
     touch(&home.join("anime/Monster/ep01.mkv"));
     touch(&home.join("anime/rewatch/Bleach/ep01.mkv"));
@@ -2197,7 +2200,7 @@ fn script_log_eof_completes_only_the_played_series_under_every_root_layout() {
     );
 
     // Root stored as a symlink, mpv logged the real path.
-    let link_dir = tempfile::tempdir().unwrap();
+    let link_dir = testutil::tempdir().unwrap();
     let home = link_dir.path();
     touch(&home.join("real/Monster/ep01.mkv"));
     std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
@@ -2211,7 +2214,7 @@ fn script_log_eof_completes_only_the_played_series_under_every_root_layout() {
     );
 
     // Root stored with a trailing slash.
-    let slash_dir = tempfile::tempdir().unwrap();
+    let slash_dir = testutil::tempdir().unwrap();
     let home = slash_dir.path();
     touch(&home.join("a/Monster/ep01.mkv"));
     assert_eq!(
@@ -2226,7 +2229,7 @@ fn script_log_eof_completes_only_the_played_series_under_every_root_layout() {
 
 #[test]
 fn sync_link_with_a_root_nested_in_another_root_is_rejected_before_any_network_call() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let roots = library(
         home,
@@ -2256,7 +2259,7 @@ fn sync_link_with_a_root_nested_in_another_root_is_rejected_before_any_network_c
 
 #[test]
 fn sync_exclude_series_and_root_leave_nothing_eligible_and_state_untouched() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root_a = home.join("Anime");
@@ -2317,7 +2320,7 @@ fn sync_exclude_series_and_root_leave_nothing_eligible_and_state_untouched() {
 
 #[test]
 fn sync_exclude_on_a_root_nested_in_another_root_excludes_the_root_not_a_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let outer = home.join("Anime");
@@ -2338,7 +2341,7 @@ fn sync_exclude_on_a_root_nested_in_another_root_excludes_the_root_not_a_series(
 
 #[test]
 fn sync_exclude_errors_leave_config_untouched_and_do_not_block_other_targets() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root_a = home.join("Anime");
@@ -2412,7 +2415,7 @@ fn sync_exclude_errors_leave_config_untouched_and_do_not_block_other_targets() {
 
 #[test]
 fn sync_exclude_through_a_symlinked_root_is_stored_as_typed_and_matches_its_records() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let real = home.join("real");
@@ -2451,7 +2454,7 @@ fn sync_exclude_through_a_symlinked_root_is_stored_as_typed_and_matches_its_reco
 
 #[test]
 fn sync_exclude_never_changes_local_tracking() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root = home.join("Anime");
@@ -2470,7 +2473,7 @@ fn sync_exclude_never_changes_local_tracking() {
 
 #[test]
 fn sync_exclude_series_after_its_root_records_both_entries() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root = home.join("Anime");
@@ -2495,7 +2498,7 @@ fn sync_exclude_series_after_its_root_records_both_entries() {
 
 #[test]
 fn sync_exclude_name_that_is_both_a_series_and_a_root_errors_with_sync_exclude_hints() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let root_a = home.join("Anime");
@@ -2529,7 +2532,7 @@ fn sync_exclude_name_that_is_both_a_series_and_a_root_errors_with_sync_exclude_h
 
 #[test]
 fn sync_exclude_naming_a_nested_root_with_root_flag_is_not_a_series() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     let outer = home.join("Anime");
@@ -2560,7 +2563,7 @@ fn sync_exclude_naming_a_nested_root_with_root_flag_is_not_a_series() {
 
 #[test]
 fn sync_exclude_without_target_or_root_is_a_usage_error_and_leaves_config_untouched() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = home.join("Anime");
     touch(&root.join("Monster").join("ep01.mkv"));

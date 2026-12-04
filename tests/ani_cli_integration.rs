@@ -1,6 +1,9 @@
 //! Real-binary tests for the ani-cli source: config, history, mpv-log and
 //! state.toml all live under a temp `HOME`.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -48,7 +51,7 @@ fn state_field(state: &str, key: &str) -> Option<String> {
 
 #[test]
 fn a_logged_ani_cli_stream_becomes_a_record_once_the_source_is_added() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     write_history(home, "9\tblue-lock-964\tBlue Lock\n");
@@ -78,7 +81,7 @@ fn a_logged_ani_cli_stream_becomes_a_record_once_the_source_is_added() {
 
 #[test]
 fn a_logged_ani_cli_stream_is_ignored_before_the_source_is_added() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     write_history(home, "9\tblue-lock-964\tBlue Lock\n");
     write_stream(home, "a1", "Blue Lock Episode 9", 300.0, "quit");
@@ -90,7 +93,7 @@ fn a_logged_ani_cli_stream_is_ignored_before_the_source_is_added() {
 
 #[test]
 fn a_stream_whose_title_is_not_in_history_is_ignored_even_when_enabled() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     write_history(home, "9\tblue-lock-964\tBlue Lock\n");
@@ -103,7 +106,7 @@ fn a_stream_whose_title_is_not_in_history_is_ignored_even_when_enabled() {
 
 #[test]
 fn a_finished_ani_cli_episode_moves_the_record_to_the_next_episode() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     write_history(home, "9\tblue-lock-964\tBlue Lock\n");
@@ -121,9 +124,9 @@ fn a_finished_ani_cli_episode_moves_the_record_to_the_next_episode() {
 
 #[test]
 fn ani_cli_history_path_follows_ani_cli_hist_dir() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
-    let hist = tempfile::tempdir().unwrap();
+    let hist = testutil::tempdir().unwrap();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     fs::write(
         hist.path().join("ani-hsts"),
@@ -161,7 +164,7 @@ fn stdout_of(output: &Output) -> String {
 
 #[test]
 fn list_and_status_show_an_ani_cli_show_with_its_episode_and_position() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
 
@@ -177,7 +180,7 @@ fn list_and_status_show_an_ani_cli_show_with_its_episode_and_position() {
 
 #[test]
 fn pause_and_drop_an_ani_cli_show_keep_its_stored_position() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
 
@@ -206,7 +209,7 @@ fn pause_and_drop_an_ani_cli_show_keep_its_stored_position() {
 
 #[test]
 fn pausing_an_unknown_ani_cli_show_fails_without_writing_state() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
     assert!(run(home, &["status"]).status.success());
@@ -285,7 +288,7 @@ mod resume {
 
     #[test]
     fn start_offers_a_paused_ani_cli_show_with_its_episode() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -302,7 +305,7 @@ mod resume {
 
     #[test]
     fn start_never_offers_a_dropped_ani_cli_show() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -316,7 +319,7 @@ mod resume {
 
     #[test]
     fn resuming_an_unfinished_episode_replays_it_from_the_saved_second() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "args = [\"--dub\"]", "");
@@ -341,7 +344,7 @@ mod resume {
 
     #[test]
     fn resume_returns_once_ani_cli_is_past_its_early_failures_and_leaves_it_playing() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let release = home.join("release");
         let done = home.join("done");
@@ -394,7 +397,7 @@ mod resume {
 
     #[test]
     fn resume_gives_ani_clis_menu_an_empty_answer_so_no_second_episode_plays() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let plays = home.join("plays.txt");
         let fake = fake_ani_cli(
@@ -420,7 +423,7 @@ mod resume {
 
     #[test]
     fn resume_writes_ani_clis_output_to_a_launch_log_next_to_the_state() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "echo hello-from-ani-cli");
         write_config(home, &fake, "", "");
@@ -439,7 +442,7 @@ mod resume {
 
     #[test]
     fn resuming_a_finished_episode_plays_the_next_one_with_no_start_flag() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -456,7 +459,7 @@ mod resume {
 
     #[test]
     fn resuming_keeps_the_users_own_player_flags_after_start() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -476,7 +479,7 @@ mod resume {
                 "\"Blue Lock\" is no longer in ani-cli's history",
             ),
         ] {
-            let home_dir = tempfile::tempdir().unwrap();
+            let home_dir = testutil::tempdir().unwrap();
             let home = home_dir.path();
             let fake = fake_ani_cli(home, 0, "");
             write_config(home, &fake, "", "");
@@ -503,7 +506,7 @@ mod resume {
 
     #[test]
     fn resume_runs_ani_cli_when_the_title_is_listed_twice_in_history() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -527,7 +530,7 @@ mod resume {
 
     #[test]
     fn resume_is_blocked_by_a_missing_mpv_script_before_ani_cli_runs() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         let missing = home.join("no-such-dir/tsuzuki.lua");
@@ -542,7 +545,7 @@ mod resume {
 
     #[test]
     fn a_failing_ani_cli_is_reported_as_a_warning_with_a_failure_exit() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 1, "");
         write_config(home, &fake, "", "");
@@ -564,7 +567,7 @@ mod resume {
 
     #[test]
     fn ani_cli_reporting_an_invalid_episode_after_a_finished_one_completes_the_show() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 1, "echo 'Invalid episode!' >&2");
         write_config(home, &fake, "", "");
@@ -593,7 +596,7 @@ mod resume {
 
     #[test]
     fn ani_cli_reporting_an_invalid_episode_mid_episode_leaves_the_show_alone() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 1, "echo 'Invalid episode!' >&2");
         write_config(home, &fake, "", "");
@@ -619,7 +622,7 @@ mod resume {
 
     #[test]
     fn a_different_show_taking_the_title_is_warned_about_after_the_run() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let hist = home.join(".local/state/ani-cli/ani-hsts");
         let fake = fake_ani_cli(
@@ -644,7 +647,7 @@ mod resume {
 
     #[test]
     fn resume_leaves_ani_cli_history_untouched() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let fake = fake_ani_cli(home, 0, "");
         write_config(home, &fake, "", "");
@@ -660,7 +663,7 @@ mod resume {
 
 #[test]
 fn a_saved_mal_total_completes_an_ani_cli_show_once_its_last_episode_is_finished() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     write_history(home, "12\tblue-lock-964\tBlue Lock\n");
@@ -692,7 +695,7 @@ fn a_saved_mal_total_completes_an_ani_cli_show_once_its_last_episode_is_finished
 
 #[test]
 fn pause_and_drop_reject_a_completed_ani_cli_show_and_leave_state_untouched() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     assert!(run(home, &["add", "ani-cli"]).status.success());
     write_history(home, "12\tblue-lock-964\tBlue Lock\n");
@@ -718,7 +721,7 @@ fn pause_and_drop_reject_a_completed_ani_cli_show_and_leave_state_untouched() {
 
 #[test]
 fn pausing_an_already_paused_ani_cli_show_succeeds_and_keeps_it_paused() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
     assert!(run(home, &["pause", "Blue Lock"]).status.success());
@@ -740,7 +743,7 @@ fn config_text(home: &Path) -> String {
 
 #[test]
 fn sync_exclude_names_an_ani_cli_show_or_the_whole_source() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
     assert!(run(home, &["status"]).status.success());
@@ -765,7 +768,7 @@ fn sync_exclude_names_an_ani_cli_show_or_the_whole_source() {
 
 #[test]
 fn sync_exclude_of_an_unknown_ani_cli_show_fails_and_leaves_config_untouched() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
     assert!(run(home, &["status"]).status.success());
@@ -779,7 +782,7 @@ fn sync_exclude_of_an_unknown_ani_cli_show_fails_and_leaves_config_untouched() {
 
 #[test]
 fn sync_with_every_ani_cli_show_excluded_has_nothing_to_do_and_needs_no_network() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     watched_blue_lock(home);
     assert!(
@@ -870,7 +873,7 @@ mod doctor {
 
     #[test]
     fn doctor_reports_the_ani_cli_section_only_once_the_source_is_added() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &["ani-cli", "fzf"]);
         write_history(home, "9\tblue-lock-964\tBlue Lock\n");
@@ -889,7 +892,7 @@ mod doctor {
 
     #[test]
     fn doctor_fails_when_ani_cli_or_its_menu_is_missing() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &[]);
         assert!(run(home, &["add", "ani-cli"]).status.success());
@@ -909,7 +912,7 @@ mod doctor {
 
     #[test]
     fn doctor_flags_a_show_that_left_the_history_and_forget_orphans_removes_only_it() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &["ani-cli", "fzf"]);
         assert!(run(home, &["add", "ani-cli"]).status.success());
@@ -942,7 +945,7 @@ mod doctor {
 
     #[test]
     fn doctor_warns_when_ani_cli_history_is_missing_and_never_calls_records_stale() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &["ani-cli", "fzf"]);
         assert!(run(home, &["add", "ani-cli"]).status.success());
@@ -967,7 +970,7 @@ mod doctor {
 
     #[test]
     fn doctor_checks_the_menu_named_by_ani_cli_menu_and_falls_back_to_fzf_when_it_is_empty() {
-        let home_dir = tempfile::tempdir().unwrap();
+        let home_dir = testutil::tempdir().unwrap();
         let home = home_dir.path();
         let bin = bin_with(home, &["ani-cli", "rofi"]);
         assert!(run(home, &["add", "ani-cli"]).status.success());

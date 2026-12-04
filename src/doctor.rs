@@ -662,9 +662,9 @@ pub fn check_mal_auth(status: &crate::mal::TokenStatus) -> CheckResult {
 mod tests {
     use super::*;
     use crate::state::{SeriesRecord, Status};
+    use crate::testutil::tempdir;
     use std::fs as std_fs;
     use std::time::Duration;
-    use tempfile::tempdir;
 
     // --- Section rendering ---
 
@@ -972,7 +972,7 @@ mod tests {
 
     #[test]
     fn flatpak_probe_paths_keeps_roots_then_targets_with_files_probed_by_parent_dir() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::testutil::tempdir().unwrap();
         let storage = dir.path().join("storage");
         std_fs::create_dir_all(storage.join("season")).unwrap();
         std_fs::File::create(storage.join("ep01.mkv")).unwrap();

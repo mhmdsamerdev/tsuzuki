@@ -104,7 +104,7 @@ pub(crate) fn expand_tilde(path: &Path, home: Option<&Path>) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::tempdir;
+    use crate::testutil::tempdir;
 
     #[test]
     fn rejects_nonexistent_path() {

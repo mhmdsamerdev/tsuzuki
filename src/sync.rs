@@ -1064,9 +1064,9 @@ fn run_sync_on_date(
 mod tests {
     use super::*;
     use crate::mal::HttpError;
+    use crate::testutil::tempdir;
     use std::cell::RefCell;
     use std::fs;
-    use tempfile::tempdir;
 
     /// `fuzzy_match_threshold` for end-to-end `run_sync` tests that aren't about
     /// the threshold boundary.

@@ -1,5 +1,8 @@
 //! Real-binary checks for script-log skipping, the `resume_seconds` boundary, `pause`/`drop`/`exclude` errors and a corrupt `state.toml`.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -61,7 +64,7 @@ fn write_log_entry(home: &Path, name: &str, source: &Path, body: &str, offset_se
 
 #[test]
 fn list_skips_redirect_and_malformed_script_log_entries_and_still_reads_the_valid_one() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let ep02 = root.join("Monster/ep02.mkv");
@@ -96,7 +99,7 @@ fn list_skips_redirect_and_malformed_script_log_entries_and_still_reads_the_vali
 
 #[test]
 fn list_ignores_a_leftover_mpv_watch_later_entry_and_creates_no_state() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let dir = home.join(".local/state/mpv/watch_later");
@@ -121,7 +124,7 @@ fn list_ignores_a_leftover_mpv_watch_later_entry_and_creates_no_state() {
 
 #[test]
 fn list_loads_a_config_that_still_has_the_removed_watch_later_dir_key() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let config = home.join(".config/tsuzuki/config.toml");
@@ -153,7 +156,7 @@ fn list_loads_a_config_that_still_has_the_removed_watch_later_dir_key() {
 
 #[test]
 fn list_with_position_exactly_resume_seconds_records_it_and_just_below_does_not() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let ep1 = root.join("Monster/ep01.mkv");
@@ -191,7 +194,7 @@ fn list_with_position_exactly_resume_seconds_records_it_and_just_below_does_not(
 
 #[test]
 fn pause_and_drop_without_a_record_exit_nonzero_with_a_plain_message() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home);
 
@@ -208,7 +211,7 @@ fn pause_and_drop_without_a_record_exit_nonzero_with_a_plain_message() {
 
 #[test]
 fn exclude_with_an_absolute_path_is_rejected_and_leaves_config_untouched() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home);
     let config = home.join(".config/tsuzuki/config.toml");
@@ -226,7 +229,7 @@ fn exclude_with_an_absolute_path_is_rejected_and_leaves_config_untouched() {
 
 #[test]
 fn corrupt_state_toml_errors_without_panic_and_is_not_overwritten() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     library(home);
     fs::create_dir_all(state_file(home).parent().unwrap()).unwrap();
@@ -252,7 +255,7 @@ fn state_text(home: &Path) -> String {
 
 #[test]
 fn dropped_series_stays_dropped_on_a_leftover_reading_and_resumes_on_a_fresh_one() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let ep01 = root.join("Monster/ep01.mkv");
@@ -290,7 +293,7 @@ fn dropped_series_stays_dropped_on_a_leftover_reading_and_resumes_on_a_fresh_one
 
 #[test]
 fn completed_series_rewatched_mid_episode_is_in_progress_at_that_position() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
     let root = library(home);
     let ep01 = root.join("Monster/ep01.mkv");

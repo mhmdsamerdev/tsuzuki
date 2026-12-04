@@ -355,8 +355,8 @@ fn is_suggest_worthy(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testutil::tempdir;
     use std::fs;
-    use tempfile::tempdir;
 
     fn touch(path: &Path) {
         if let Some(parent) = path.parent() {

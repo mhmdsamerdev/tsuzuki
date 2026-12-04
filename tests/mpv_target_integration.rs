@@ -4,6 +4,9 @@
 
 #![cfg(unix)]
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -13,7 +16,7 @@ use std::time::{Duration, Instant};
 const BUNDLED_SCRIPT: &str = include_str!("../contrib/mpv/tsuzuki.lua");
 
 struct Env {
-    _dir: tempfile::TempDir,
+    _dir: testutil::TempDir,
     home: PathBuf,
     bin: PathBuf,
     /// Created by the fake mpv after it writes its arguments to `launched.args`;
@@ -25,7 +28,7 @@ impl Env {
     /// A temp `HOME` with `~/Anime/Monster/ep01.mkv` tracked, a fake `mpv` in
     /// `bin`, and `[mpv]` set to `mpv_table`.
     fn new(mpv_table: &str) -> Env {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = testutil::tempdir().unwrap();
         let home = dir.path().join("home");
         let bin = dir.path().join("bin");
         let launched = dir.path().join("launched");

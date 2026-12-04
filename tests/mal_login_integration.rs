@@ -8,6 +8,9 @@
 //! Set `TSUZUKI_TEST_MAL_CLIENT_ID` to test the `[mal] client_id` override instead of the default;
 //! its app needs `http://127.0.0.1:8734/callback` as redirect URL.
 
+#[path = "../src/testutil.rs"]
+mod testutil;
+
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -19,7 +22,7 @@ fn tsuzuki_bin() -> &'static str {
 #[test]
 #[ignore = "requires manual browser interaction against the live MAL API — see module docs"]
 fn real_login_flow_against_the_live_mal_api() {
-    let home_dir = tempfile::tempdir().unwrap();
+    let home_dir = testutil::tempdir().unwrap();
     let home = home_dir.path();
 
     // Optional override; unset, no config.toml is written and the default client id is used.
