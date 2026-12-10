@@ -3,6 +3,7 @@
 //! absence of an entry is never evidence.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -66,11 +67,15 @@ fn is_newer_than(entry: &ScriptLogEntry, cutoff: Option<u64>) -> bool {
     let Some(cutoff) = cutoff else {
         return true;
     };
-    let mtime_seconds = entry
+    mtime_seconds(entry) > cutoff
+}
+
+/// The entry file's mtime in unix seconds.
+fn mtime_seconds(entry: &ScriptLogEntry) -> u64 {
+    entry
         .mtime
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    mtime_seconds > cutoff
+        .map_or(0, |d| d.as_secs())
 }
 
 /// Reconciles every series that has a record or real activity under a tracked
@@ -118,14 +123,55 @@ fn reconcile_with_inputs(
     let resume_seconds = config.thresholds.resume_seconds;
     let completion_remaining_seconds = config.thresholds.completion_remaining_seconds;
 
+    // Records changed below are stamped with this moment, before the log is
+    // read: an entry written while the run is walking a slow disk then still
+    // counts as new next time.
+    let scan_started = now_unix();
+    let stamps_before: BTreeMap<(String, String), u64> = state
+        .series
+        .iter()
+        .map(|r| ((r.root.clone(), r.name.clone()), r.updated_at))
+        .collect();
     let resolved = script_log::resolve_roots(&config.roots.paths, home);
-    let scan = script_log::scan_script_log_full(script_log_dirs, &resolved, home);
+    // An entry from before its series' record last changed was already
+    // applied, so it costs no lookup of its file. The whole second of the
+    // update still counts as new: a wrong guess then only costs a walk.
+    let updated_at: BTreeMap<(&str, &str), u64> = state
+        .series
+        .iter()
+        .map(|r| ((r.root.as_str(), r.name.as_str()), r.updated_at))
+        .collect();
+    let folder_exists = std::sync::Mutex::new(BTreeMap::<(String, String), bool>::new());
+    let already_applied = |entry: &ScriptLogEntry| {
+        let logged = expand_tilde(&entry.source_path, home);
+        let Some((root, name)) = script_log::textual_series(&resolved, &logged) else {
+            return false;
+        };
+        if updated_at
+            .get(&(root.as_str(), name.as_str()))
+            .is_some_and(|&at| mtime_seconds(entry) < at)
+        {
+            return true;
+        }
+        // A series folder that is gone leaves its record inert, so its
+        // entries can change nothing.
+        let exists = *folder_exists
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry((root.clone(), name.clone()))
+            .or_insert_with(|| {
+                fs::metadata(expand_tilde(Path::new(&root), home).join(&name)).is_ok()
+            });
+        !exists
+    };
+    // An entry below the thresholds changes nothing, so its file is never looked up.
+    let scan = script_log::scan_script_log_full(script_log_dirs, &resolved, home, &|entry| {
+        classify_entry(entry, resume_seconds, completion_remaining_seconds).is_some()
+            && !already_applied(entry)
+    });
     let candidates = scan.files;
 
     let mut pairs: BTreeSet<(String, String)> = BTreeSet::new();
-    for record in state.series.iter().filter(|r| r.root != ani_cli::ROOT) {
-        pairs.insert((record.root.clone(), record.name.clone()));
-    }
     for (real_source, candidate) in &candidates {
         if classify_entry(candidate, resume_seconds, completion_remaining_seconds).is_none() {
             continue;
@@ -160,6 +206,14 @@ fn reconcile_with_inputs(
     }
 
     apply_idle_auto_pause(state, config.thresholds.auto_pause_days, now_unix());
+
+    for record in &mut state.series {
+        let unchanged = stamps_before.get(&(record.root.clone(), record.name.clone()))
+            == Some(&record.updated_at);
+        if !unchanged && record.updated_at > scan_started {
+            record.updated_at = scan_started;
+        }
+    }
 }
 
 /// Reconciles every ani-cli show that has a claimed reading. A show without
@@ -359,7 +413,7 @@ fn classify_root_and_series(
             continue;
         }
 
-        for (name, real_child) in &r.outside_children {
+        for (name, real_child) in r.outside_children() {
             if real_source.starts_with(real_child) {
                 consider_match(&mut best, real_child.clone(), &r.root, name);
             }
@@ -1088,30 +1142,33 @@ mod tests {
 
     #[test]
     fn a_finish_supersedes_an_earlier_resume_only_when_newer_and_on_a_later_episode() {
-        let resume = ("ep01.mkv", Rd::NoDuration(300.0), 100);
+        // Past the wall-clock `updated_at` the first reconcile stamps, so every
+        // reading counts as new activity and only the mtime order decides.
+        const BASE: u64 = 4_000_000_000;
+        let resume = ("ep01.mkv", Rd::NoDuration(300.0), BASE + 100);
         let cases: &[(&str, &[&str], u64, Row)] = &[
             (
                 "newer finish of the last episode completes",
                 &TWO,
-                160,
+                BASE + 160,
                 row(Status::Completed, "Monster/ep01.mkv", 300.0, 2),
             ),
             (
                 "newer finish of a middle episode advances past it",
                 &THREE,
-                160,
+                BASE + 160,
                 row(Status::InProgress, "Monster/ep03.mkv", 0.0, 3),
             ),
             (
                 "an equal mtime loses to the resume",
                 &TWO,
-                100,
+                BASE + 100,
                 row(Status::InProgress, "Monster/ep01.mkv", 300.0, 1),
             ),
             (
                 "an older finish loses to the resume",
                 &TWO,
-                40,
+                BASE + 40,
                 row(Status::InProgress, "Monster/ep01.mkv", 300.0, 1),
             ),
         ];
@@ -1148,8 +1205,10 @@ mod tests {
                     let stored = Some((status, "Monster/ep01.mkv", 300.0, 1));
                     let (before, state) = run(&THREE, &[("ep01.mkv", rd, mtime)], stored);
 
+                    // An active record skips readings from before its last
+                    // update; dropped and completed ones also skip the same second.
                     let sees_it = match status {
-                        Status::InProgress | Status::Paused => true,
+                        Status::InProgress | Status::Paused => mtime >= CUTOFF,
                         Status::Dropped | Status::Completed => mtime > CUTOFF,
                     };
                     let label = format!("{status:?} {mtime}");

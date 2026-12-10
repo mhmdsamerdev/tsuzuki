@@ -11,7 +11,7 @@ use crate::ani_cli;
 use crate::anitomy;
 use crate::config::Config;
 use crate::exclude;
-use crate::roots::{expand_tilde, normalize};
+use crate::roots::{Normalizer, expand_tilde, normalize, tracked_real_paths};
 use crate::series;
 use crate::state::{SeriesRecord, State, Status};
 
@@ -146,6 +146,51 @@ pub fn sorted_for_list(mut overviews: Vec<SeriesOverview>) -> Vec<SeriesOverview
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.root.cmp(&b.root))
     });
+    overviews
+}
+
+/// The in-progress series of [`all_series`], in its order, found from the
+/// records alone: each is checked on disk with [`series::is_series_dir_with`]
+/// instead of listing every series folder, so a library on a sleeping drive
+/// is only touched for the series being resumed.
+pub fn in_progress_series(
+    config: &Config,
+    state: &State,
+    home: Option<&Path>,
+) -> Vec<SeriesOverview> {
+    let tracked_root_real_paths = tracked_real_paths(config, home);
+    let mut normalizer = Normalizer::new(home);
+    let mut overviews = Vec::new();
+
+    for root in &config.roots.paths {
+        let expanded_root = expand_tilde(Path::new(root), home);
+        let mut records: Vec<&SeriesRecord> = state
+            .series
+            .iter()
+            .filter(|r| r.root == *root && r.status == Status::InProgress)
+            .collect();
+        records.sort_by(|a, b| natord::compare(&a.name, &b.name));
+        for record in records {
+            if series::is_series_dir_with(
+                &expanded_root.join(&record.name),
+                &tracked_root_real_paths,
+                &mut normalizer,
+            ) {
+                overviews.push(overview_for(root, &record.name, Some(record), 0));
+            }
+        }
+    }
+
+    if config.ani_cli.enabled {
+        for record in state
+            .series
+            .iter()
+            .filter(|r| r.root == ani_cli::ROOT && r.status == Status::InProgress)
+        {
+            overviews.push(overview_for(ani_cli::ROOT, &record.name, Some(record), 0));
+        }
+    }
+
     overviews
 }
 
@@ -475,6 +520,67 @@ mod tests {
         let fresh = overviews.iter().find(|o| o.name == "Fresh Show").unwrap();
         assert_eq!(fresh.status, None);
         assert_eq!(fresh.file_count, 1);
+    }
+
+    #[test]
+    fn in_progress_series_lists_only_live_in_progress_series_in_all_series_order() {
+        use crate::testutil::tempdir;
+        use std::fs;
+
+        let dir = tempdir().unwrap();
+        let anime = dir.path().join("Anime");
+        let rewatches = anime.join("Rewatches");
+        for series in ["Zed", "Alpha", "Napping"] {
+            fs::create_dir_all(anime.join(series)).unwrap();
+        }
+        fs::create_dir_all(rewatches.join("Bebop")).unwrap();
+
+        let mut config = Config::default();
+        for root in [&anime, &rewatches] {
+            config.roots.paths.push(root.to_string_lossy().into_owned());
+        }
+        let record = |root: &Path, name: &str, status| SeriesRecord {
+            root: root.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            status,
+            current_relative_path: format!("{name}/ep01.mkv"),
+            position_seconds: 100.0,
+            episode_number: Some(1),
+            updated_at: 1,
+            mal_episode_awareness: None,
+            season_number: None,
+        };
+        let state = State {
+            series: vec![
+                record(&rewatches, "Bebop", Status::InProgress),
+                record(&anime, "Zed", Status::InProgress),
+                record(&anime, "Alpha", Status::InProgress),
+                record(&anime, "Napping", Status::Paused),
+                // Folder gone: the record is inert.
+                record(&anime, "Moved", Status::InProgress),
+                // A tracked root is never a series of its parent.
+                record(&anime, "Rewatches", Status::InProgress),
+            ],
+            mal_links: Vec::new(),
+        };
+
+        let live = |root: &Path, name: &str| SeriesOverview {
+            root: root.to_string_lossy().into_owned(),
+            name: name.to_string(),
+            status: Some(Status::InProgress),
+            episode_number: Some(1),
+            season_number: None,
+            position_seconds: Some(100.0),
+            file_count: 0,
+        };
+        assert_eq!(
+            in_progress_series(&config, &state, None),
+            vec![
+                live(&anime, "Alpha"),
+                live(&anime, "Zed"),
+                live(&rewatches, "Bebop")
+            ]
+        );
     }
 
     #[test]

@@ -970,11 +970,9 @@ fn resume_command(
         ControlFlow::Continue(scope) => scope,
     };
 
-    let overviews = overview::all_series(config, &state, home, false);
     let in_progress: Vec<_> = overview::group_by_root(
-        overviews
+        overview::in_progress_series(config, &state, home)
             .into_iter()
-            .filter(|o| o.status == Some(Status::InProgress))
             .filter(|o| in_scope(&scope, &o.root))
             .collect(),
         &config.roots.paths,
@@ -1040,11 +1038,7 @@ fn status_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Ex
         Err(code) => return code,
     };
 
-    let overviews = overview::all_series(config, &state, home, false);
-    let in_progress: Vec<_> = overviews
-        .into_iter()
-        .filter(|o| o.status == Some(Status::InProgress))
-        .collect();
+    let in_progress = overview::in_progress_series(config, &state, home);
 
     if in_progress.is_empty() {
         println!("Nothing in progress.");
@@ -1718,6 +1712,7 @@ fn doctor_command(
         &script_log::mpv_log_dirs(home),
         &script_log::resolve_roots(&config.roots.paths, home),
         home,
+        &|_| true,
     );
     let entry_mtimes: Vec<std::time::SystemTime> = scan.files.values().map(|e| e.mtime).collect();
     mpv_issues.extend(doctor::check_entry_timestamps(

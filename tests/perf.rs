@@ -398,6 +398,16 @@ fn perf_access_commands_touch_only_what_they_need() {
             if !counts_files && unwalked.contains(path) {
                 failures.insert(format!("{label}: walked an unplayed series {path:?}"));
             }
+            // Series symlinked out to another disk: their episodes are only
+            // looked up by the commands that count files.
+            if !counts_files
+                && path.extension().is_some_and(|e| e == "mkv")
+                && ["Elsewhere", "Storage"]
+                    .iter()
+                    .any(|dir| path.starts_with(home.join(dir)))
+            {
+                failures.insert(format!("{label}: walked a symlinked-out series {path:?}"));
+            }
         }
         println!("access {label:<20} {:>6} lookups", touched.len());
     }

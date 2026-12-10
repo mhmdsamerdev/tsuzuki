@@ -5,6 +5,7 @@ All notable changes to Tsuzuki are documented here.
 ## [Unreleased]
 
 - `update` no longer fails with HTTP 403 when GitHub's API rate limit is reached.
+- Commands no longer wake a sleeping drive for series you didn't just play. A log entry older than its series' last update is no longer re-applied, and one logged through a symlink chain that isn't its canonical path may no longer match.
 
 ## [v0.3.1]
 

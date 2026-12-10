@@ -13,7 +13,8 @@
 //!
 //! The comment-line path is the identity check; the hash is never trusted.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -163,15 +164,17 @@ pub fn scan_script_log(
     tracked_roots: &[String],
     home: Option<&Path>,
 ) -> BTreeMap<PathBuf, ScriptLogEntry> {
-    scan_script_log_full(dirs, &resolve_roots(tracked_roots, home), home).files
+    scan_script_log_full(dirs, &resolve_roots(tracked_roots, home), home, &|_| true).files
 }
 
 /// [`scan_script_log`] against roots the caller already resolved, also
-/// returning the stream entries.
+/// returning the stream entries. A file entry `keep` rejects is dropped before
+/// any disk lookup of its path.
 pub(crate) fn scan_script_log_full(
     dirs: &[PathBuf],
     resolved: &[ResolvedRoot],
     home: Option<&Path>,
+    keep: &(dyn Fn(&ScriptLogEntry) -> bool + Sync),
 ) -> ScriptLogScan {
     let paths: Vec<PathBuf> = dirs
         .iter()
@@ -181,7 +184,7 @@ pub(crate) fn scan_script_log_full(
 
     let mut files = Vec::new();
     let mut streams = Vec::new();
-    for (key, entry) in read_entries(&paths, resolved, home) {
+    for (key, entry) in read_entries(&paths, resolved, home, keep) {
         match key {
             Some(key) => files.push((key, entry)),
             None => streams.push(entry),
@@ -190,8 +193,8 @@ pub(crate) fn scan_script_log_full(
 
     let mut files = merge_freshest_wins(files);
     files.retain(|real_source, entry| {
-        is_under_a_tracked_root(real_source, resolved)
-            || logged_series(resolved, &entry.source_path).is_some()
+        logged_series(resolved, &entry.source_path).is_some()
+            || is_under_a_tracked_root(real_source, resolved)
     });
     ScriptLogScan {
         files,
@@ -208,10 +211,55 @@ pub(crate) struct ResolvedRoot {
     /// path carries.
     pub expanded_root: PathBuf,
     pub real_root: PathBuf,
+    outside_children: std::sync::OnceLock<Vec<(String, PathBuf)>>,
+    link_targets: std::sync::OnceLock<Vec<(String, PathBuf)>>,
+    tracked_real_roots: std::sync::Arc<Vec<PathBuf>>,
+    home: Option<PathBuf>,
+}
+
+impl ResolvedRoot {
+    /// `(series name, where it points)` for the root's symlinked children, read from the links alone
+    /// and cleaned of `.` and `..` without touching the target's disk. Only a
+    /// hint for [`may_belong_to_a_root`]: a link through another symlink can
+    /// still resolve elsewhere, which `outside_children` settles exactly.
+    fn link_targets(&self) -> &[(String, PathBuf)] {
+        self.link_targets.get_or_init(|| {
+            let Ok(entries) = fs::read_dir(&self.expanded_root) else {
+                return Vec::new();
+            };
+            entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+                .filter_map(|e| {
+                    let target = fs::read_link(e.path()).ok()?;
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    Some((name, lexically_clean(&self.expanded_root.join(target))))
+                })
+                .collect()
+        })
+    }
+
     /// `(series name, canonical series path)` for series folders that resolve
     /// outside `real_root` (symlinked out): the only ones a prefix match on
-    /// `real_root` can't see. Empty when the root can't be read.
-    pub outside_children: Vec<(String, PathBuf)>,
+    /// `real_root` can't see. Empty when the root can't be read. Looked up on
+    /// first use: it stats every symlink target, which wakes a sleeping drive,
+    /// and most runs never need it.
+    pub fn outside_children(&self) -> &[(String, PathBuf)] {
+        self.outside_children.get_or_init(|| {
+            let mut normalizer = Normalizer::new(self.home.as_deref());
+            series::series_in_root(&self.expanded_root, &self.tracked_real_roots)
+                .map(|list| {
+                    list.into_iter()
+                        .map(|child| {
+                            let real_child = normalizer.normalize(&child.path);
+                            (child.name, real_child)
+                        })
+                        .filter(|(_, real_child)| !real_child.starts_with(&self.real_root))
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+    }
 }
 
 /// Resolves every tracked root and its series folders.
@@ -221,29 +269,18 @@ pub(crate) fn resolve_roots(tracked_roots: &[String], home: Option<&Path>) -> Ve
         .map(|r| normalize(Path::new(r), home))
         .collect();
 
-    let mut normalizer = Normalizer::new(home);
+    let tracked_real_roots = std::sync::Arc::new(tracked_root_real_paths);
     tracked_roots
         .iter()
-        .zip(&tracked_root_real_paths)
-        .map(|(root, real_root)| {
-            let expanded_root = expand_tilde(Path::new(root), home);
-            let outside_children = series::series_in_root(&expanded_root, &tracked_root_real_paths)
-                .map(|list| {
-                    list.into_iter()
-                        .map(|child| {
-                            let real_child = normalizer.normalize(&child.path);
-                            (child.name, real_child)
-                        })
-                        .filter(|(_, real_child)| !real_child.starts_with(real_root))
-                        .collect()
-                })
-                .unwrap_or_default();
-            ResolvedRoot {
-                root: root.clone(),
-                expanded_root,
-                real_root: real_root.clone(),
-                outside_children,
-            }
+        .zip(tracked_real_roots.iter())
+        .map(|(root, real_root)| ResolvedRoot {
+            root: root.clone(),
+            expanded_root: expand_tilde(Path::new(root), home),
+            real_root: real_root.clone(),
+            outside_children: std::sync::OnceLock::new(),
+            link_targets: std::sync::OnceLock::new(),
+            tracked_real_roots: tracked_real_roots.clone(),
+            home: home.map(Path::to_path_buf),
         })
         .collect()
 }
@@ -276,13 +313,49 @@ pub(crate) fn logged_series(resolved: &[ResolvedRoot], logged: &Path) -> Option<
     best.map(|(r, name)| (r.root.clone(), name))
 }
 
+/// [`logged_series`], else the series a path logged by its real location sits
+/// in: under a root's real path, or under where one of its symlinked series
+/// points. Judged from the path alone, longest match first; `None` when no
+/// match is certain.
+pub(crate) fn textual_series(resolved: &[ResolvedRoot], logged: &Path) -> Option<(String, String)> {
+    if let Some(found) = logged_series(resolved, logged) {
+        return Some(found);
+    }
+    let mut best: Option<(usize, String, String)> = None;
+    // `depth`: path components needed below `prefix` to name a file in a series.
+    let mut consider = |prefix: &Path, root: &ResolvedRoot, name: Option<&str>, depth: usize| {
+        let Ok(rel) = logged.strip_prefix(prefix) else {
+            return;
+        };
+        let parts: Vec<_> = rel.components().collect();
+        if parts.len() < depth || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+            return;
+        }
+        let name = name.map_or_else(
+            || parts[0].as_os_str().to_string_lossy().into_owned(),
+            str::to_string,
+        );
+        let len = prefix.as_os_str().len();
+        if best.as_ref().is_none_or(|(b, _, _)| len > *b) {
+            best = Some((len, root.root.clone(), name));
+        }
+    };
+    for r in resolved {
+        consider(&r.real_root, r, None, 2);
+        for (name, target) in r.link_targets() {
+            consider(target, r, Some(name), 1);
+        }
+    }
+    best.map(|(_, root, name)| (root, name))
+}
+
 /// True if the canonical `real_source` is under any tracked root. Tries a
 /// whole-root prefix match first, then falls back to the series folders
 /// symlinked outside the root, whose entries the prefix match never sees.
 pub(crate) fn is_under_a_tracked_root(real_source: &Path, resolved: &[ResolvedRoot]) -> bool {
     resolved.iter().any(|r| {
         real_source.starts_with(&r.real_root)
-            || r.outside_children
+            || r.outside_children()
                 .iter()
                 .any(|(_, real_child)| real_source.starts_with(real_child))
     })
@@ -312,9 +385,26 @@ const PARALLEL_READ_MIN: usize = 128;
 /// Reads wait on the disk, not the CPU, so this doesn't follow the core count.
 const READ_THREADS: usize = 8;
 
+/// `path` without `.` components and with each `..` cancelling the component before it.
+fn lexically_clean(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !clean.pop() {
+                    clean.push(component);
+                }
+            }
+            other => clean.push(other),
+        }
+    }
+    clean
+}
+
 /// Whether a logged file could belong to a tracked root, judged by its path
-/// alone, with no disk access: it sits under a root as typed, under a root's
-/// real path, or under a series folder symlinked out of a root. A path with
+/// alone, with no disk access to the series: it sits under a root as typed,
+/// under a root's real path, or under where a symlinked series folder points. A path with
 /// `.` or `..` can lead anywhere, so it always counts. Anything else, even
 /// reached through a symlink into a root, is not followed.
 fn may_belong_to_a_root(logged: &Path, resolved: &[ResolvedRoot]) -> bool {
@@ -324,53 +414,74 @@ fn may_belong_to_a_root(logged: &Path, resolved: &[ResolvedRoot]) -> bool {
     {
         return true;
     }
-    resolved.iter().any(|r| {
-        logged.starts_with(&r.expanded_root)
-            || logged.starts_with(&r.real_root)
-            || r.outside_children
-                .iter()
-                .any(|(_, real_child)| logged.starts_with(real_child))
-    })
+    resolved
+        .iter()
+        .any(|r| logged.starts_with(&r.expanded_root) || logged.starts_with(&r.real_root))
+        || resolved
+            .iter()
+            .any(|r| r.link_targets().iter().any(|(_, t)| logged.starts_with(t)))
 }
 
 /// Parses each entry file; a stream entry (with a title) comes back with no
-/// key, a file entry with its canonical source path. A file entry that can't
-/// belong to a root is dropped before any disk lookup of its path: a library
-/// on a spun-down HDD would otherwise wake for every file ever played. Large
-/// logs are split across threads: a cold disk serves overlapping small reads
-/// far faster than one after another.
+/// key, a file entry with its canonical source path. Before any disk lookup of
+/// a file entry's path it is dropped if it is not the freshest for its logged
+/// path, if `keep` rejects it, or if it can't belong to a root: a library on a
+/// spun-down HDD would otherwise wake for every file ever played. Large logs
+/// are split across threads: a cold disk serves overlapping small reads far
+/// faster than one after another.
 fn read_entries(
     paths: &[PathBuf],
     resolved: &[ResolvedRoot],
     home: Option<&Path>,
+    keep: &(dyn Fn(&ScriptLogEntry) -> bool + Sync),
 ) -> Vec<(Option<PathBuf>, ScriptLogEntry)> {
-    let read_chunk = |chunk: &[PathBuf]| {
-        let mut normalizer = Normalizer::new(home);
+    let parsed = in_chunks(paths, |chunk| {
         chunk
             .iter()
             .filter_map(|path| parse_entry_file(path))
+            .collect()
+    });
+
+    let mut newest: HashMap<&OsStr, SystemTime> = HashMap::new();
+    for entry in parsed.iter().filter(|e| e.title.is_none()) {
+        let slot = newest
+            .entry(entry.source_path.as_os_str())
+            .or_insert(entry.mtime);
+        *slot = (*slot).max(entry.mtime);
+    }
+    let (streams, files): (Vec<_>, Vec<_>) = parsed.iter().partition(|e| e.title.is_some());
+    let files: Vec<&ScriptLogEntry> = files
+        .into_iter()
+        .filter(|e| newest[e.source_path.as_os_str()] == e.mtime)
+        .collect();
+
+    let mut keyed = in_chunks(&files, |chunk| {
+        let mut normalizer = Normalizer::new(home);
+        chunk
+            .iter()
             .filter_map(|entry| {
-                if entry.title.is_some() {
-                    return Some((None, entry));
-                }
                 let logged = expand_tilde(&entry.source_path, home);
-                if !may_belong_to_a_root(&logged, resolved) {
+                if !may_belong_to_a_root(&logged, resolved) || !keep(entry) {
                     return None;
                 }
-                let key = normalizer.normalize(&logged);
-                Some((Some(key), entry))
+                Some((Some(normalizer.normalize(&logged)), (*entry).clone()))
             })
-            .collect::<Vec<_>>()
-    };
+            .collect()
+    });
+    keyed.extend(streams.into_iter().map(|e| (None, e.clone())));
+    keyed
+}
 
-    if paths.len() < PARALLEL_READ_MIN {
-        return read_chunk(paths);
+/// Maps `items` through `read`, on several threads when there are many.
+fn in_chunks<T: Sync, R: Send>(items: &[T], read: impl Fn(&[T]) -> Vec<R> + Sync) -> Vec<R> {
+    if items.len() < PARALLEL_READ_MIN {
+        return read(items);
     }
-    let chunk_size = paths.len().div_ceil(READ_THREADS);
+    let chunk_size = items.len().div_ceil(READ_THREADS);
     std::thread::scope(|scope| {
-        let workers: Vec<_> = paths
+        let workers: Vec<_> = items
             .chunks(chunk_size)
-            .map(|chunk| scope.spawn(|| read_chunk(chunk)))
+            .map(|chunk| scope.spawn(|| read(chunk)))
             .collect();
         workers
             .into_iter()
@@ -751,7 +862,7 @@ mod tests {
                     order.reverse();
                 }
                 let files = scan_script_log(&order, &roots, None);
-                let scan = scan_script_log_full(&order, &resolved, None);
+                let scan = scan_script_log_full(&order, &resolved, None, &|_| true);
                 let streams: Vec<_> = scan
                     .streams
                     .into_iter()
@@ -803,7 +914,7 @@ mod tests {
         write(&log.join("bad"), "garbage\n", 0);
 
         let roots = roots_in(&dir, &["Anime"]);
-        let scan = scan_script_log_full(&[log], &resolve_roots(&roots, None), None);
+        let scan = scan_script_log_full(&[log], &resolve_roots(&roots, None), None, &|_| true);
 
         let positions: BTreeMap<PathBuf, (Option<f64>, SystemTime)> = scan
             .files
