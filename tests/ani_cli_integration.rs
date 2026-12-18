@@ -370,11 +370,7 @@ mod resume {
         assert!(!done.exists(), "tsuzuki waited for ani-cli to finish");
         assert_eq!(
             stdout_of(&output),
-            format!(
-                "→ Resuming \"Blue Lock\" — episode 9 (05:00)\n  → ani-cli keeps playing; output: {}\n",
-                home.join(".local/share/tsuzuki/ani-cli-launch.log")
-                    .display()
-            )
+            "→ Resuming \"Blue Lock\" — episode 9 (05:00)\n"
         );
         assert!(String::from_utf8_lossy(&output.stderr).contains("hianime.at links fetched"));
         let state = state_text(home);

@@ -749,10 +749,7 @@ fn play_ani_cli(
     let log = launch::ani_cli_log_path(mpv);
     match launch::start_ani_cli(command, &log, launch::ANI_CLI_START_WAIT) {
         Ok(launch::AniCliRun::Finished) => {}
-        Ok(launch::AniCliRun::Playing) => {
-            println!("  → ani-cli keeps playing; output: {}", log.display());
-            return ExitCode::SUCCESS;
-        }
+        Ok(launch::AniCliRun::Playing) => return ExitCode::SUCCESS,
         Ok(launch::AniCliRun::TimedOut) => {
             eprintln!("⚠ ani-cli is still starting; output: {}", log.display());
             return ExitCode::SUCCESS;
