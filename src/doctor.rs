@@ -483,7 +483,11 @@ pub fn find_orphans(
     let mut orphans = Vec::new();
     for root in valid_roots {
         let expanded = roots::expand_tilde(Path::new(root), home);
-        let Ok(live) = series::series_in_root(&expanded, &tracked_root_real_paths) else {
+        let Ok(live) = series::series_in_root(
+            &expanded,
+            &tracked_root_real_paths,
+            &config.roots.video_extensions,
+        ) else {
             continue;
         };
         let live_names: HashSet<String> = live.into_iter().map(|s| s.name).collect();

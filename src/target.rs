@@ -72,6 +72,7 @@ pub fn resolve_series_root(
             if is_series_dir(
                 &expand_tilde(Path::new(&root), home).join(series),
                 &real_roots,
+                &config.roots.video_extensions,
             ) {
                 Ok(root)
             } else {
@@ -88,6 +89,7 @@ pub fn resolve_series_root(
                     is_series_dir(
                         &expand_tilde(Path::new(root), home).join(series),
                         &real_roots,
+                        &config.roots.video_extensions,
                     )
                 })
                 .cloned()
@@ -146,7 +148,13 @@ pub fn resolve_positional(
         .roots
         .paths
         .iter()
-        .filter(|root| is_series_dir(&expand_tilde(Path::new(root), home).join(arg), &real_roots))
+        .filter(|root| {
+            is_series_dir(
+                &expand_tilde(Path::new(root), home).join(arg),
+                &real_roots,
+                &config.roots.video_extensions,
+            )
+        })
         .cloned()
         .collect();
     if has_ani_cli_series(config, state, arg) {

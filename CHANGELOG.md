@@ -6,6 +6,7 @@ All notable changes to Tsuzuki are documented here.
 
 - Resuming an ani-cli show no longer prints the log path once playback starts.
 - `update` no longer fails with HTTP 403 when GitHub's API rate limit is reached.
+- A video file directly under a root (or a symlink to one) is now a one-episode series, tracked and resumable like any other. It syncs to MyAnimeList only when the matched entry has exactly one episode.
 - Commands no longer wake a sleeping drive for series you didn't just play. A log entry older than its series' last update is no longer re-applied, and one logged through a symlink chain that isn't its canonical path may no longer match.
 
 ## [v0.3.1]

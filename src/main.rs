@@ -188,7 +188,8 @@ fn add_command(
             .find(|r| r.display().to_string() == *subject)
         {
             let expanded = roots::expand_tilde(root, home);
-            let count = series::series_in_root(&expanded, &tracked).map_or(0, |s| s.len());
+            let count = series::series_in_root(&expanded, &tracked, &config.roots.video_extensions)
+                .map_or(0, |s| s.len());
             *result = match count {
                 0 => "added (no series found)".to_string(),
                 1 => "added (1 series)".to_string(),
@@ -653,10 +654,12 @@ fn play_series(
     }
 }
 
-/// `file` relative to its series folder, or the bare file name if it isn't under it.
+/// `file` relative to its series folder, or the bare file name if it isn't under
+/// it or is the series itself (a loose video).
 fn relative_to_series(file: &Path, series_dir: &Path) -> String {
     file.strip_prefix(series_dir)
         .ok()
+        .filter(|rel| !rel.as_os_str().is_empty())
         .or_else(|| file.file_name().map(Path::new))
         .unwrap_or(file)
         .display()
@@ -1472,6 +1475,7 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         &targets,
         sync::API_CALL_DELAY,
         config.mal.fuzzy_match_threshold,
+        &config.roots.video_extensions,
     );
 
     // The totals just saved can finish an ani-cli show.
@@ -1518,6 +1522,7 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
             sync::OutcomeKind::NoExactMatch { .. } | sync::OutcomeKind::EmptyList => {
                 needs_linking += 1;
             }
+            sync::OutcomeKind::NotSingleEpisode => {}
             sync::OutcomeKind::Failed(_) | sync::OutcomeKind::Unreachable(_) => failed += 1,
         }
     }
@@ -1605,6 +1610,11 @@ fn sync_outcome_lines(outcome: &sync::SeriesOutcome, local_advance: Option<u32>)
         }
         sync::OutcomeKind::EmptyList => {
             vec![format!("⚠ {name} — your MyAnimeList list is empty")]
+        }
+        sync::OutcomeKind::NotSingleEpisode => {
+            vec![format!(
+                "⚠ {name} — not a single-episode MyAnimeList entry, not synced"
+            )]
         }
         sync::OutcomeKind::Failed(msg) => vec![format!("✗ {name} — sync failed: {msg}")],
         sync::OutcomeKind::Unreachable(reason) => {
@@ -1707,7 +1717,7 @@ fn doctor_command(
 
     let scan = script_log::scan_script_log_full(
         &script_log::mpv_log_dirs(home),
-        &script_log::resolve_roots(&config.roots.paths, home),
+        &script_log::resolve_roots(&config.roots.paths, &config.roots.video_extensions, home),
         home,
         &|_| true,
     );
@@ -1726,7 +1736,12 @@ fn doctor_command(
                 let mut symlink_targets = Vec::new();
                 for (root, real_root) in config.roots.paths.iter().zip(&tracked) {
                     let expanded = roots::expand_tilde(Path::new(root), home);
-                    symlink_targets.extend(series::outside_targets(&expanded, real_root, &tracked));
+                    symlink_targets.extend(series::outside_targets(
+                        &expanded,
+                        real_root,
+                        &tracked,
+                        &config.roots.video_extensions,
+                    ));
                     roots_real.push(real_root.clone());
                 }
                 let probed = doctor::flatpak_probe_paths(&roots_real, &symlink_targets);

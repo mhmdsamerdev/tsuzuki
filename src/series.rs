@@ -15,19 +15,28 @@ pub struct Series {
     pub path: PathBuf,
 }
 
-/// Lists the depth-1 directories of `root` as series, naturally sorted by name.
-/// Symlinked directories count; loose files are ignored.
+/// Lists the depth-1 directories and video files of `root` as series, naturally
+/// sorted by name. Symlinked directories and files count.
 ///
 /// A child whose real path is in `tracked_root_real_paths` is skipped: it is its own
 /// root and contributes its series independently.
 #[allow(dead_code)]
-pub fn series_in_root(root: &Path, tracked_root_real_paths: &[PathBuf]) -> io::Result<Vec<Series>> {
+pub fn series_in_root(
+    root: &Path,
+    tracked_root_real_paths: &[PathBuf],
+    video_extensions: &[String],
+) -> io::Result<Vec<Series>> {
     let mut series = Vec::new();
     let mut normalizer = Normalizer::new(None);
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        if is_series_dir_with(&path, tracked_root_real_paths, &mut normalizer) {
+        if is_series_dir_with(
+            &path,
+            tracked_root_real_paths,
+            video_extensions,
+            &mut normalizer,
+        ) {
             let name = entry.file_name().to_string_lossy().into_owned();
             series.push(Series { path, name });
         }
@@ -36,25 +45,41 @@ pub fn series_in_root(root: &Path, tracked_root_real_paths: &[PathBuf]) -> io::R
     Ok(series)
 }
 
-/// True for a directory (symlinks followed) that is not itself a tracked root.
-pub fn is_series_dir(path: &Path, tracked_root_real_paths: &[PathBuf]) -> bool {
-    is_series_dir_with(path, tracked_root_real_paths, &mut Normalizer::new(None))
+/// True for a directory (symlinks followed) that is not itself a tracked root, or
+/// for a video file (a one-episode series).
+pub fn is_series_dir(
+    path: &Path,
+    tracked_root_real_paths: &[PathBuf],
+    video_extensions: &[String],
+) -> bool {
+    is_series_dir_with(
+        path,
+        tracked_root_real_paths,
+        video_extensions,
+        &mut Normalizer::new(None),
+    )
 }
 
-/// [`is_series_dir`] sharing one [`Normalizer`] across many paths.
+/// [`is_series_dir`] sharing one [`Normalizer`] across many paths. One stat
+/// decides it; only a directory is normalized, since a file is never a root.
 pub fn is_series_dir_with(
     path: &Path,
     tracked_root_real_paths: &[PathBuf],
+    video_extensions: &[String],
     normalizer: &mut Normalizer,
 ) -> bool {
-    is_dir_following_symlinks(path)
-        && !tracked_root_real_paths.contains(&normalizer.normalize(path))
+    match fs::metadata(path) {
+        Ok(m) if m.is_dir() => !tracked_root_real_paths.contains(&normalizer.normalize(path)),
+        Ok(m) if m.is_file() => is_video_file(path, video_extensions),
+        _ => false,
+    }
 }
 
 /// Episodes of a series in natural order: at each level, subdirectories (depth-first)
 /// come before that level's own video files.
 /// Only files matching `video_extensions` (case-insensitive) are listed. Symlinks are
 /// followed; a directory whose real path was already visited is not entered again.
+/// A video file as `series_path` is its own single episode.
 #[allow(dead_code)]
 pub fn ordered_episodes(
     series_path: &Path,
@@ -82,14 +107,27 @@ pub fn ordered_episodes_excluding(
     if let Ok(real_root) = fs::canonicalize(series_path) {
         visited.insert(real_root);
     }
-    walk(
+    match walk(
         series_path,
         video_extensions,
         &excluded_real,
         &mut episodes,
         &mut visited,
-    )?;
-    Ok(episodes)
+    ) {
+        Ok(()) => Ok(episodes),
+        // A video file is its own single episode; no extra stat for directories.
+        Err(e) if e.kind() == io::ErrorKind::NotADirectory => {
+            let real = fs::canonicalize(series_path).unwrap_or_else(|_| series_path.to_path_buf());
+            let listed =
+                is_video_file(series_path, video_extensions) && !is_excluded(&real, &excluded_real);
+            Ok(if listed {
+                vec![series_path.to_path_buf()]
+            } else {
+                Vec::new()
+            })
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Real paths of the symlinked directories and files under `series_path` that
@@ -113,8 +151,9 @@ pub fn outside_targets(
     root: &Path,
     real_root: &Path,
     tracked_root_real_paths: &[PathBuf],
+    video_extensions: &[String],
 ) -> Vec<PathBuf> {
-    let Ok(children) = series_in_root(root, tracked_root_real_paths) else {
+    let Ok(children) = series_in_root(root, tracked_root_real_paths, video_extensions) else {
         return Vec::new();
     };
     let mut targets = Vec::new();
@@ -226,17 +265,13 @@ fn is_excluded(real_path: &Path, excluded: &HashSet<PathBuf>) -> bool {
         .any(|e| real_path == e || real_path.starts_with(e))
 }
 
-fn is_dir_following_symlinks(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
-}
-
 fn entry_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
 }
 
-fn is_video_file(path: &Path, video_extensions: &[String]) -> bool {
+pub(crate) fn is_video_file(path: &Path, video_extensions: &[String]) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| video_extensions.iter().any(|v| v.eq_ignore_ascii_case(ext)))
@@ -245,8 +280,13 @@ fn is_video_file(path: &Path, video_extensions: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
     use crate::testutil::{TempDir, tempdir};
     use std::time::Duration;
+
+    fn video_exts() -> Vec<String> {
+        Config::default().roots.video_extensions
+    }
 
     type Links = &'static [(&'static str, &'static str)];
     type Strs = &'static [&'static str];
@@ -300,11 +340,31 @@ mod tests {
         const REWATCH: Strs = &["Anime/Monster", "Anime/Rewatches/Monster"];
         let cases = [
             SeriesCase {
-                name: "depth-1 dirs verbatim, loose files ignored",
+                name: "depth-1 dirs and video files verbatim, other files ignored",
                 dirs: &["Anime/Monster", "Anime/One Piece"],
-                files: &["Anime/readme.txt"],
+                files: &["Anime/readme.txt", "Anime/Movie.mkv"],
                 root: "Anime",
-                want: &["Monster", "One Piece"],
+                want: &["Monster", "Movie.mkv", "One Piece"],
+                ..Default::default()
+            },
+            SeriesCase {
+                name: "video extension matches case-insensitively",
+                files: &["Anime/MOVIE.MKV"],
+                root: "Anime",
+                want: &["MOVIE.MKV"],
+                ..Default::default()
+            },
+            SeriesCase {
+                name: "symlinked video file is a series; broken and non-video links are not",
+                dirs: &["storage"],
+                files: &["storage/Film.mkv", "storage/notes.txt"],
+                links: &[
+                    ("Anime/Film.mkv", "storage/Film.mkv"),
+                    ("Anime/notes.txt", "storage/notes.txt"),
+                    ("Anime/Gone.mkv", "storage/Gone.mkv"),
+                ],
+                root: "Anime",
+                want: &["Film.mkv"],
                 ..Default::default()
             },
             SeriesCase {
@@ -368,14 +428,25 @@ mod tests {
                     path: base.join(c.root).join(n),
                 })
                 .collect();
-            let got = series_in_root(&base.join(c.root), &reals(base, c.tracked)).unwrap();
+            let got =
+                series_in_root(&base.join(c.root), &reals(base, c.tracked), &video_exts()).unwrap();
             assert_eq!(got, want, "{}", c.name);
         }
     }
 
     #[test]
     fn is_series_dir_decides_per_path_kind() {
-        let dir = build("", &["plain", "root"], &["file.mkv"], &[("link", "root")]);
+        let dir = build(
+            "",
+            &["plain", "root"],
+            &["movie.mkv", "notes.txt"],
+            &[
+                ("link", "root"),
+                ("movie-link.mkv", "movie.mkv"),
+                ("notes-link.txt", "notes.txt"),
+                ("broken-link.mkv", "gone.mkv"),
+            ],
+        );
         let Some(dir) = dir else { return };
         let base = dir.path();
         let tracked = reals(base, &["root"]);
@@ -383,11 +454,35 @@ mod tests {
             ("plain", true),
             ("root", false),
             ("link", false),
-            ("file.mkv", false),
+            ("movie.mkv", true),
+            ("movie-link.mkv", true),
+            ("notes.txt", false),
+            ("notes-link.txt", false),
+            ("broken-link.mkv", false),
             ("missing", false),
         ];
         for (rel, want) in cases {
-            assert_eq!(is_series_dir(&base.join(rel), &tracked), want, "{rel}");
+            assert_eq!(
+                is_series_dir(&base.join(rel), &tracked, &video_exts()),
+                want,
+                "{rel}"
+            );
+        }
+    }
+
+    #[test]
+    fn ordered_episodes_of_a_video_file_is_that_file_unless_excluded_or_not_video() {
+        let dir = build("", &[], &["movie.mkv", "notes.txt"], &[]);
+        let Some(dir) = dir else { return };
+        let base = dir.path();
+        let cases: [(&str, Vec<PathBuf>, Vec<PathBuf>); 3] = [
+            ("movie.mkv", vec![], vec![base.join("movie.mkv")]),
+            ("movie.mkv", vec![base.join("movie.mkv")], vec![]),
+            ("notes.txt", vec![], vec![]),
+        ];
+        for (rel, excluded, want) in cases {
+            let got = ordered_episodes_excluding(&base.join(rel), &video_exts(), &excluded);
+            assert_eq!(got.unwrap(), want, "{rel} excluding {excluded:?}");
         }
     }
 
@@ -649,7 +744,7 @@ mod tests {
         let base = dir.path();
         let root = reals(base, &["tv"]).remove(0);
         let tracked = reals(base, &["tv", "other"]);
-        let mut got = outside_targets(&base.join("tv"), &root, &tracked);
+        let mut got = outside_targets(&base.join("tv"), &root, &tracked, &video_exts());
         got.sort();
         let want = reals(base, &["storage/Linked", "elsewhere/S02", "storage/e1.mkv"]);
         assert_eq!(got, want);
@@ -657,7 +752,7 @@ mod tests {
         // An unreadable root yields nothing.
         let missing = base.join("gone");
         assert_eq!(
-            outside_targets(&missing, &missing, &[]),
+            outside_targets(&missing, &missing, &[], &video_exts()),
             Vec::<PathBuf>::new()
         );
     }

@@ -34,7 +34,7 @@ Not a player, library manager, or MAL replacement. Maintenance mode: fixes, smal
 - Pure Rust only, no C/C++ dependencies. `vendor/anitomy` is read-only (edit only for a reproduced, blocking parsing bug). Distribution is prebuilt binaries via cargo-dist only.
 
 ## Architecture
-- A series is the depth-1 directory under a tracked root. Its name is the directory name verbatim. Odd layouts become their own root.
+- A series is a depth-1 directory under a tracked root, or a video file directly in it (a one-episode series). Its name is the entry name verbatim. Odd layouts become their own root.
 - Thresholds are flat seconds (`resume_seconds`, `completion_remaining_seconds`), never percentages. Every tunable has a config field.
 - A moved or deleted series folder is a new series. The old record stays inert until `doctor --fix --forget-orphans`. No rename detection.
 - `Completed` is set only by reconcile when the final episode finishes, or for ani-cli shows by `resume` when ani-cli reports `Invalid episode!` (see "ani-cli source"); `pause`/`drop` reject it. Paused and dropped series are excluded from sync. `pause`/`drop` never zero the stored position.

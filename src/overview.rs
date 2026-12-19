@@ -66,8 +66,11 @@ pub fn all_series(
 
     for root in &config.roots.paths {
         let expanded_root = expand_tilde(Path::new(root), home);
-        let Ok(series_list) = series::series_in_root(&expanded_root, &tracked_root_real_paths)
-        else {
+        let Ok(series_list) = series::series_in_root(
+            &expanded_root,
+            &tracked_root_real_paths,
+            &config.roots.video_extensions,
+        ) else {
             continue;
         };
         let excluded = exclude::excluded_paths_for_root(config, root, home);
@@ -174,6 +177,7 @@ pub fn in_progress_series(
             if series::is_series_dir_with(
                 &expanded_root.join(&record.name),
                 &tracked_root_real_paths,
+                &config.roots.video_extensions,
                 &mut normalizer,
             ) {
                 overviews.push(overview_for(root, &record.name, Some(record), 0));

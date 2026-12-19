@@ -784,6 +784,9 @@ pub enum OutcomeKind {
     NoExactMatch { suggestion: Option<Candidate> },
     /// Not yet linked, and the user's MAL list is completely empty.
     EmptyList,
+    /// A loose video whose MAL entry doesn't have exactly one episode, so the
+    /// file can't be told to be the whole entry. Nothing was pushed.
+    NotSingleEpisode,
     /// Any failure for this series; the rest of the run continues.
     Failed(String),
     /// MAL could not be reached (the reason is URL-free). The run stops here,
@@ -832,10 +835,25 @@ pub fn is_sync_excluded(config: &Config, root: &str, name: &str) -> bool {
         .any(|e| e.root == root && e.series.as_deref().is_none_or(|s| s == name))
 }
 
+/// The MAL title of a loose video series: its file name without the video
+/// extension. `None` for any other series (a root-level video is named with its
+/// extension; a directory series is not).
+fn loose_video_title<'a>(
+    root: &str,
+    name: &'a str,
+    video_extensions: &[String],
+) -> Option<&'a str> {
+    if root == ani_cli::ROOT || !series::is_video_file(Path::new(name), video_extensions) {
+        return None;
+    }
+    Path::new(name).file_stem().and_then(|s| s.to_str())
+}
+
 /// Records eligible for a MAL merge: not paused or dropped, not sync-excluded,
-/// and either a folder series (root still tracked, directory present) or an
+/// and either a folder series (root still tracked, directory or video file present) or an
 /// ani-cli show while that source is on. Completed records are included so
 /// they reach MAL.
+/// A loose video is included only once finished.
 pub fn eligible_targets(
     state: &State,
     config: &Config,
@@ -847,6 +865,10 @@ pub fn eligible_targets(
         .iter()
         .filter(|record| {
             !matches!(record.status, Status::Paused | Status::Dropped)
+                // A loose video only ever syncs once finished.
+                && (record.status == Status::Completed
+                    || loose_video_title(&record.root, &record.name, &config.roots.video_extensions)
+                        .is_none())
                 && !is_sync_excluded(config, &record.root, &record.name)
                 && if record.root == ani_cli::ROOT {
                     config.ani_cli.enabled
@@ -855,6 +877,7 @@ pub fn eligible_targets(
                         && is_series_dir(
                             &expand_tilde(Path::new(&record.root), home).join(&record.name),
                             &real_roots,
+                            &config.roots.video_extensions,
                         )
                 }
         })
@@ -876,6 +899,7 @@ pub fn run_sync(
     targets: &[(String, String)],
     delay: Duration,
     fuzzy_match_threshold: f64,
+    video_extensions: &[String],
 ) -> Vec<SeriesOutcome> {
     let sync_date = Local::now().format("%Y-%m-%d").to_string();
     run_sync_on_date(
@@ -885,6 +909,7 @@ pub fn run_sync(
         targets,
         delay,
         fuzzy_match_threshold,
+        video_extensions,
         &sync_date,
     )
 }
@@ -903,6 +928,7 @@ fn failure_outcome(root: &str, name: &str, e: &SyncApiError) -> SeriesOutcome {
 }
 
 /// [`run_sync`] with the date injected for tests.
+#[allow(clippy::too_many_arguments)]
 fn run_sync_on_date(
     client: &dyn MalHttpClient,
     bearer_token: &str,
@@ -910,6 +936,7 @@ fn run_sync_on_date(
     targets: &[(String, String)],
     delay: Duration,
     fuzzy_match_threshold: f64,
+    video_extensions: &[String],
     sync_date: &str,
 ) -> Vec<SeriesOutcome> {
     if targets.is_empty() {
@@ -934,10 +961,18 @@ fn run_sync_on_date(
     let mut is_first_call = list.is_none(); // the list fetch, if any, used the first slot
 
     for (root, name) in targets {
-        let local = state
-            .find(root, name)
-            .map(local_effective_episode)
-            .unwrap_or(0);
+        // A loose video that reaches here is finished, and finishing it is the
+        // one episode it can account for.
+        let loose_title = loose_video_title(root, name, video_extensions);
+        let title = loose_title.unwrap_or(name);
+        let local = if loose_title.is_some() {
+            1
+        } else {
+            state
+                .find(root, name)
+                .map(local_effective_episode)
+                .unwrap_or(0)
+        };
         let local_finished = state
             .find(root, name)
             .is_some_and(|record| record.status == Status::Completed);
@@ -954,7 +989,15 @@ fn run_sync_on_date(
                         });
                         continue;
                     }
-                    match find_exact_match(name, entries) {
+                    match find_exact_match(title, entries) {
+                        Some(entry) if loose_title.is_some() && entry.num_episodes != 1 => {
+                            outcomes.push(SeriesOutcome {
+                                root: root.clone(),
+                                name: name.clone(),
+                                kind: OutcomeKind::NotSingleEpisode,
+                            });
+                            continue;
+                        }
                         Some(entry) => {
                             let id = entry.id;
                             upsert_link(state, root, name, id);
@@ -1003,7 +1046,7 @@ fn run_sync_on_date(
                                 name: name.clone(),
                                 kind: OutcomeKind::NoExactMatch {
                                     suggestion: best_candidate(
-                                        name,
+                                        title,
                                         entries,
                                         fuzzy_match_threshold,
                                     ),
@@ -1027,6 +1070,9 @@ fn run_sync_on_date(
         throttle(&mut is_first_call, delay);
         let result = fetch_anime_status(client, bearer_token, mal_id).and_then(|status| {
             store_total(state, root, name, status.num_episodes);
+            if loose_title.is_some() && status.num_episodes != 1 {
+                return Ok(None);
+            }
             merge_and_maybe_update(
                 client,
                 bearer_token,
@@ -1036,9 +1082,15 @@ fn run_sync_on_date(
                 local_finished,
                 sync_date,
             )
+            .map(Some)
         });
         match result {
-            Ok(action) => {
+            Ok(None) => outcomes.push(SeriesOutcome {
+                root: root.clone(),
+                name: name.clone(),
+                kind: OutcomeKind::NotSingleEpisode,
+            }),
+            Ok(Some(action)) => {
                 apply_merge_result(state, root, name, action);
                 outcomes.push(SeriesOutcome {
                     root: root.clone(),
@@ -1069,6 +1121,10 @@ mod tests {
     use std::fs;
 
     const THRESHOLD: f64 = 0.8;
+
+    fn video_exts() -> Vec<String> {
+        Config::default().roots.video_extensions
+    }
     const DATE: &str = "2026-09-23";
     const ANIME: &str = "~/Anime";
 
@@ -1283,6 +1339,7 @@ mod tests {
             targets,
             Duration::ZERO,
             THRESHOLD,
+            &video_exts(),
             DATE,
         )
     }
@@ -1720,6 +1777,7 @@ mod tests {
                 &[target("One Piece")],
                 Duration::ZERO,
                 THRESHOLD,
+                &video_exts(),
             );
 
             let label = match &outcomes[0].kind {
@@ -1750,6 +1808,7 @@ mod tests {
             &[target("One Piece")],
             Duration::ZERO,
             THRESHOLD,
+            &video_exts(),
         );
 
         assert_eq!(outcomes.len(), 1);
@@ -1774,6 +1833,7 @@ mod tests {
                 &[target("One Piece")],
                 Duration::ZERO,
                 THRESHOLD,
+                &video_exts(),
             );
             assert_eq!(
                 state.mal_links,
@@ -1793,6 +1853,7 @@ mod tests {
                 &[target("One Piece")],
                 Duration::ZERO,
                 THRESHOLD,
+                &video_exts(),
             );
             assert_eq!(
                 state.mal_links,
@@ -1955,6 +2016,7 @@ mod tests {
             &[],
             Duration::ZERO,
             THRESHOLD,
+            &video_exts(),
         );
         assert_eq!(outcomes, Vec::new());
         assert_eq!(*client.get_calls.borrow(), Vec::<String>::new());
@@ -2418,6 +2480,7 @@ mod tests {
             &[ani_target("Blue Lock")],
             Duration::ZERO,
             THRESHOLD,
+            &video_exts(),
         );
         assert_eq!(outcomes[0].kind, merged(7, MergeAction::Push(8)));
         assert_eq!(
@@ -2448,6 +2511,7 @@ mod tests {
             &[ani_target("Blue Lock")],
             Duration::ZERO,
             THRESHOLD,
+            &video_exts(),
         );
         let advanced = apply_synced_progress(&ani_config(true), &mut state, &outcomes, None);
         assert_eq!(outcomes[0].kind, merged(7, MergeAction::Pull(18)));
@@ -2484,5 +2548,98 @@ mod tests {
                 "num_watched_episodes=12&status=completed&finish_date=2026-09-23"
             )]
         );
+    }
+
+    #[test]
+    fn a_loose_video_syncs_only_to_a_single_episode_mal_entry() {
+        /// Where the MAL entry comes from, with its episode total.
+        #[derive(Clone, Copy)]
+        enum Mal {
+            /// Found by title on the user's list.
+            Listed(u32),
+            /// Already linked, read by id.
+            Linked(u32),
+        }
+        let loose = SeriesRecord {
+            name: "Movie.mkv".to_string(),
+            current_relative_path: "Movie.mkv".to_string(),
+            // An episode number above 1 must not leak into what is pushed.
+            ..record_with(Status::Completed, 5, 0.0)
+        };
+        let pushed = || {
+            vec![patch(
+                7,
+                "num_watched_episodes=1&status=completed&finish_date=2026-09-23",
+            )]
+        };
+        let skipped = OutcomeKind::NotSingleEpisode;
+        // (mal, outcome, patches, links kept)
+        let cases = [
+            (
+                Mal::Listed(1),
+                merged(7, MergeAction::Push(1)),
+                pushed(),
+                vec![link("Movie.mkv", 7, Some(1))],
+            ),
+            (Mal::Listed(12), skipped.clone(), vec![], vec![]),
+            (Mal::Listed(0), skipped.clone(), vec![], vec![]),
+            (
+                Mal::Linked(1),
+                merged(7, MergeAction::Push(1)),
+                pushed(),
+                vec![link("Movie.mkv", 7, Some(1))],
+            ),
+            (
+                Mal::Linked(12),
+                skipped.clone(),
+                vec![],
+                vec![link("Movie.mkv", 7, Some(12))],
+            ),
+            (
+                Mal::Linked(0),
+                skipped,
+                vec![],
+                vec![link("Movie.mkv", 7, None)],
+            ),
+        ];
+        for (i, (mal, outcome, patches, links)) in cases.into_iter().enumerate() {
+            let client = FakeClient::new();
+            let mut state = match mal {
+                Mal::Listed(total) => {
+                    client.push_list_response(200, &list_json("Movie", 7, 0, total));
+                    state_of(vec![loose.clone()], vec![])
+                }
+                Mal::Linked(total) => {
+                    let total = (total > 0).then_some(total);
+                    client.push_status_response(200, &status_json(7, "watching", 0, total));
+                    state_of(vec![loose.clone()], vec![link("Movie.mkv", 7, None)])
+                }
+            };
+
+            let got = run_all(&client, &mut state, &[target("Movie.mkv")]);
+
+            assert_eq!(got[0].kind, outcome, "case {i}");
+            assert_eq!(*client.patch_calls.borrow(), patches, "case {i}");
+            assert_eq!(state.mal_links, links, "case {i}");
+        }
+    }
+
+    #[test]
+    fn eligible_targets_include_a_loose_video_only_once_it_is_finished() {
+        let (dir, config) = tracked(&["Anime"], &["Anime"]);
+        let anime = at(dir.path(), "Anime");
+        fs::File::create(dir.path().join("Anime/Movie.mkv")).unwrap();
+        for status in all_statuses() {
+            let state = state_of(vec![series_at(&anime, "Movie.mkv", status)], Vec::new());
+            let expected = match status {
+                Status::Completed => vec![(anime.clone(), "Movie.mkv".to_string())],
+                Status::InProgress | Status::Paused | Status::Dropped => Vec::new(),
+            };
+            assert_eq!(
+                eligible_targets(&state, &config, Some(dir.path())),
+                expected,
+                "{status:?}"
+            );
+        }
     }
 }

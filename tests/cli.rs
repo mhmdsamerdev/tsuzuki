@@ -1573,3 +1573,45 @@ fn sync_exclude_resolves_nested_symlinked_and_name_clashing_roots_as_a_root() {
     )));
     assert_eq!(snapshot(home), before);
 }
+
+#[test]
+fn a_loose_video_under_a_root_is_a_one_episode_series_that_lists_and_resumes() {
+    let dir = testutil::tempdir().unwrap();
+    let home = dir.path();
+    let anime = home.join("anime");
+    touch(&anime.join("Show/ep01.mkv"));
+    touch(&anime.join("Movie.mkv"));
+    touch(&anime.join("Other.mkv"));
+    touch(&anime.join("notes.txt"));
+    touch(&home.join("storage/Real.mkv"));
+    std::os::unix::fs::symlink(home.join("storage/Real.mkv"), anime.join("Linked.mkv")).unwrap();
+    add_root(home, &anime);
+
+    // A video file is a series named verbatim; other files are not.
+    assert_eq!(
+        run_ok(home, &["list"]),
+        "Never started:\n  Linked.mkv (1 files)\n  Movie.mkv (1 files)\n  Other.mkv (1 files)\n  Show (1 files)\n"
+    );
+
+    // mpv logged the file as typed, through the link and directly.
+    write_quit_entry(home, "e1", &anime.join("Linked.mkv"), 300.0);
+    write_quit_entry(home, "e2", &anime.join("Movie.mkv"), 600.0);
+    write_quit_entry(home, "e3", &anime.join("notes.txt"), 600.0);
+    assert_eq!(
+        run_ok(home, &["list"]),
+        "In progress:\n  Linked.mkv — ep. 1 (05:00) (1 files)\n  Movie.mkv — ep. 1 (10:00) (1 files)\n\nNever started:\n  Other.mkv (1 files)\n  Show (1 files)\n"
+    );
+    assert_eq!(
+        run_ok(home, &["resume", "Movie.mkv"]),
+        "→ Resuming \"Movie.mkv\" — episode 1 (10:00)\n  → Movie.mkv\n"
+    );
+    assert_eq!(
+        run_ok(home, &["start", "Other.mkv"]),
+        "→ Starting \"Other.mkv\" — episode 1 (00:00)\n  → Other.mkv\n"
+    );
+    run_ok(home, &["pause", "Movie.mkv"]);
+    assert_eq!(
+        run_ok(home, &["list"]),
+        "In progress:\n  Linked.mkv — ep. 1 (05:00) (1 files)\n\nPaused:\n  Movie.mkv — ep. 1 (10:00) (1 files)\n\nNever started:\n  Other.mkv (1 files)\n  Show (1 files)\n"
+    );
+}

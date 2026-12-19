@@ -132,7 +132,8 @@ fn reconcile_with_inputs(
         .iter()
         .map(|r| ((r.root.clone(), r.name.clone()), r.updated_at))
         .collect();
-    let resolved = script_log::resolve_roots(&config.roots.paths, home);
+    let resolved =
+        script_log::resolve_roots(&config.roots.paths, &config.roots.video_extensions, home);
     // An entry from before its series' record last changed was already
     // applied, so it costs no lookup of its file. The whole second of the
     // update still counts as new: a wrong guess then only costs a walk.
@@ -457,7 +458,12 @@ fn reconcile_one_series(
     let expanded_root = expand_tilde(Path::new(root), home);
     let series_path = expanded_root.join(name);
     // A moved or deleted folder leaves its record untouched.
-    if !series::is_series_dir_with(&series_path, tracked_real_roots, normalizer) {
+    if !series::is_series_dir_with(
+        &series_path,
+        tracked_real_roots,
+        &config.roots.video_extensions,
+        normalizer,
+    ) {
         return;
     }
 
@@ -1309,6 +1315,63 @@ mod tests {
         assert_eq!(state.series, vec![original]);
     }
 
+    // --- loose video files ---
+
+    #[test]
+    fn a_loose_video_under_a_root_is_a_one_episode_series() {
+        // (file under the root, whether it is a symlink to a file elsewhere,
+        // what mpv logged, expected rows). The link is logged as typed.
+        let cases: [(&str, bool, Rd, Vec<Row>); 6] = [
+            (
+                "Movie.mkv",
+                false,
+                Rd::Quit(600.0),
+                vec![row(Status::InProgress, "Movie.mkv", 600.0, 1)],
+            ),
+            (
+                "Movie.mkv",
+                false,
+                Rd::NearEnd,
+                vec![row(Status::Completed, "Movie.mkv", 0.0, 1)],
+            ),
+            ("Movie.mkv", false, Rd::Quit(5.0), vec![]),
+            (
+                "Link.MKV",
+                true,
+                Rd::Quit(600.0),
+                vec![row(Status::InProgress, "Link.MKV", 600.0, 1)],
+            ),
+            ("notes.txt", false, Rd::Quit(600.0), vec![]),
+            ("Movie.mkv", false, Rd::NoDuration(0.0), vec![]),
+        ];
+        for (file, linked, reading, want) in cases {
+            let dir = tempdir().unwrap();
+            let root = dir.path().join("Anime");
+            let logged = if linked {
+                #[cfg(not(unix))]
+                continue;
+                #[cfg(unix)]
+                {
+                    let real = dir.path().join("storage/Real.mkv");
+                    touch(&real);
+                    fs::create_dir_all(&root).unwrap();
+                    std::os::unix::fs::symlink(&real, root.join(file)).unwrap();
+                }
+                root.join(file)
+            } else {
+                touch(&root.join(file));
+                root.join(file)
+            };
+            let log_dir = dir.path().join("mpv-log");
+            script_entry_at(&log_dir, "e1", &logged, reading.fields(), FRESH);
+            let mut state = State::default();
+
+            run_reconcile(&default_config(&root), &mut state, &log_dir);
+
+            assert_eq!(rows(&state), want, "{file} linked={linked}");
+        }
+    }
+
     // --- idle auto-pause ---
 
     #[test]
@@ -1642,7 +1705,11 @@ mod tests {
         let rewatches = anime.join("Rewatches");
         touch(&anime.join("Monster").join("ep01.mkv"));
         touch(&rewatches.join("Monster").join("ep01.mkv"));
-        let resolved = script_log::resolve_roots(&roots_of(&[&anime, &rewatches]), None);
+        let resolved = script_log::resolve_roots(
+            &roots_of(&[&anime, &rewatches]),
+            &crate::config::Config::default().roots.video_extensions,
+            None,
+        );
 
         assert_eq!(
             classify_root_and_series(
@@ -1664,7 +1731,11 @@ mod tests {
         let b = dir.path().join("B").join("Anime");
         touch(&a.join("Show").join("ep01.mkv"));
         touch(&b.join("Show").join("ep01.mkv"));
-        let resolved = script_log::resolve_roots(&roots_of(&[&a, &b]), None);
+        let resolved = script_log::resolve_roots(
+            &roots_of(&[&a, &b]),
+            &crate::config::Config::default().roots.video_extensions,
+            None,
+        );
 
         assert_eq!(
             classify_root_and_series(&resolved, &normalize(&b.join("Show/ep01.mkv"), None)),
@@ -1688,7 +1759,11 @@ mod tests {
         let storage = dir.path().join("storage").join("Monster");
         touch(&storage.join("ep01.mkv"));
         symlink(&storage, rewatches.join("Monster")).unwrap();
-        let resolved = script_log::resolve_roots(&roots_of(&[&anime, &rewatches]), None);
+        let resolved = script_log::resolve_roots(
+            &roots_of(&[&anime, &rewatches]),
+            &crate::config::Config::default().roots.video_extensions,
+            None,
+        );
 
         assert_eq!(
             classify_root_and_series(
@@ -1706,7 +1781,11 @@ mod tests {
         let missing = dir.path().join("Unmounted");
         touch(&anime.join("Show").join("ep01.mkv"));
         touch(&dir.path().join("Downloads").join("clip.mkv"));
-        let resolved = script_log::resolve_roots(&roots_of(&[&anime, &missing]), None);
+        let resolved = script_log::resolve_roots(
+            &roots_of(&[&anime, &missing]),
+            &crate::config::Config::default().roots.video_extensions,
+            None,
+        );
 
         assert_eq!(
             classify_root_and_series(

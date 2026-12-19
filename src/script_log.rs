@@ -164,7 +164,17 @@ pub fn scan_script_log(
     tracked_roots: &[String],
     home: Option<&Path>,
 ) -> BTreeMap<PathBuf, ScriptLogEntry> {
-    scan_script_log_full(dirs, &resolve_roots(tracked_roots, home), home, &|_| true).files
+    scan_script_log_full(
+        dirs,
+        &resolve_roots(
+            tracked_roots,
+            &crate::config::Config::default().roots.video_extensions,
+            home,
+        ),
+        home,
+        &|_| true,
+    )
+    .files
 }
 
 /// [`scan_script_log`] against roots the caller already resolved, also
@@ -214,6 +224,7 @@ pub(crate) struct ResolvedRoot {
     outside_children: std::sync::OnceLock<Vec<(String, PathBuf)>>,
     link_targets: std::sync::OnceLock<Vec<(String, PathBuf)>>,
     tracked_real_roots: std::sync::Arc<Vec<PathBuf>>,
+    video_extensions: std::sync::Arc<Vec<String>>,
     home: Option<PathBuf>,
 }
 
@@ -247,29 +258,38 @@ impl ResolvedRoot {
     pub fn outside_children(&self) -> &[(String, PathBuf)] {
         self.outside_children.get_or_init(|| {
             let mut normalizer = Normalizer::new(self.home.as_deref());
-            series::series_in_root(&self.expanded_root, &self.tracked_real_roots)
-                .map(|list| {
-                    list.into_iter()
-                        .map(|child| {
-                            let real_child = normalizer.normalize(&child.path);
-                            (child.name, real_child)
-                        })
-                        .filter(|(_, real_child)| !real_child.starts_with(&self.real_root))
-                        .collect()
-                })
-                .unwrap_or_default()
+            series::series_in_root(
+                &self.expanded_root,
+                &self.tracked_real_roots,
+                &self.video_extensions,
+            )
+            .map(|list| {
+                list.into_iter()
+                    .map(|child| {
+                        let real_child = normalizer.normalize(&child.path);
+                        (child.name, real_child)
+                    })
+                    .filter(|(_, real_child)| !real_child.starts_with(&self.real_root))
+                    .collect()
+            })
+            .unwrap_or_default()
         })
     }
 }
 
 /// Resolves every tracked root and its series folders.
-pub(crate) fn resolve_roots(tracked_roots: &[String], home: Option<&Path>) -> Vec<ResolvedRoot> {
+pub(crate) fn resolve_roots(
+    tracked_roots: &[String],
+    video_extensions: &[String],
+    home: Option<&Path>,
+) -> Vec<ResolvedRoot> {
     let tracked_root_real_paths: Vec<_> = tracked_roots
         .iter()
         .map(|r| normalize(Path::new(r), home))
         .collect();
 
     let tracked_real_roots = std::sync::Arc::new(tracked_root_real_paths);
+    let video_extensions = std::sync::Arc::new(video_extensions.to_vec());
     tracked_roots
         .iter()
         .zip(tracked_real_roots.iter())
@@ -280,18 +300,27 @@ pub(crate) fn resolve_roots(tracked_roots: &[String], home: Option<&Path>) -> Ve
             outside_children: std::sync::OnceLock::new(),
             link_targets: std::sync::OnceLock::new(),
             tracked_real_roots: tracked_real_roots.clone(),
+            video_extensions: video_extensions.clone(),
             home: home.map(Path::to_path_buf),
         })
         .collect()
 }
 
+/// True when `parts`, a path below a series' parent, reaches `depth` components
+/// or is a lone video file name: a loose video is a series of its own.
+fn names_series(parts: &[Component], depth: usize, video_extensions: &[String]) -> bool {
+    parts.len() >= depth
+        || (parts.len() == 1
+            && series::is_video_file(Path::new(parts[0].as_os_str()), video_extensions))
+}
+
 /// The `(root, series name)` a logged path belongs to by where it sits under a
 /// tracked root as typed, before symlinks resolve. It catches files reached
 /// through symlinks below the series folder, which resolve outside every root.
-/// The series name is the depth-1 directory; the match is a claim only, since
-/// reconcile still requires the file in that series' own walk. The most
-/// specific root wins. Paths with `..` or no directory under the root never
-/// match.
+/// The series name is the depth-1 directory, or the file itself for a loose
+/// video; the match is a claim only, since reconcile still requires the file in
+/// that series' own walk. The most specific root wins. Paths with `..`, or with
+/// neither a directory nor a video file directly under the root, never match.
 pub(crate) fn logged_series(resolved: &[ResolvedRoot], logged: &Path) -> Option<(String, String)> {
     let mut best: Option<(&ResolvedRoot, String)> = None;
     for r in resolved {
@@ -299,7 +328,9 @@ pub(crate) fn logged_series(resolved: &[ResolvedRoot], logged: &Path) -> Option<
             continue;
         };
         let parts: Vec<_> = rel.components().collect();
-        if parts.len() < 2 || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+        if !names_series(&parts, 2, &r.video_extensions)
+            || !parts.iter().all(|c| matches!(c, Component::Normal(_)))
+        {
             continue;
         }
         let name = parts[0].as_os_str().to_string_lossy().into_owned();
@@ -328,7 +359,9 @@ pub(crate) fn textual_series(resolved: &[ResolvedRoot], logged: &Path) -> Option
             return;
         };
         let parts: Vec<_> = rel.components().collect();
-        if parts.len() < depth || !parts.iter().all(|c| matches!(c, Component::Normal(_))) {
+        if !names_series(&parts, depth, &root.video_extensions)
+            || !parts.iter().all(|c| matches!(c, Component::Normal(_)))
+        {
             return;
         }
         let name = name.map_or_else(
@@ -833,7 +866,11 @@ mod tests {
             // A missing dir is skipped wherever it sits in the read order.
             log_dirs.push("missing-log");
             let roots = roots_in(&dir, case.roots);
-            let resolved = resolve_roots(&roots, None);
+            let resolved = resolve_roots(
+                &roots,
+                &crate::config::Config::default().roots.video_extensions,
+                None,
+            );
 
             let want_files: BTreeMap<PathBuf, ScriptLogEntry> = case
                 .files
@@ -914,7 +951,16 @@ mod tests {
         write(&log.join("bad"), "garbage\n", 0);
 
         let roots = roots_in(&dir, &["Anime"]);
-        let scan = scan_script_log_full(&[log], &resolve_roots(&roots, None), None, &|_| true);
+        let scan = scan_script_log_full(
+            &[log],
+            &resolve_roots(
+                &roots,
+                &crate::config::Config::default().roots.video_extensions,
+                None,
+            ),
+            None,
+            &|_| true,
+        );
 
         let positions: BTreeMap<PathBuf, (Option<f64>, SystemTime)> = scan
             .files
@@ -984,7 +1030,11 @@ mod tests {
                 continue;
             }
             let dir = layout(case.touch, case.links);
-            let resolved = resolve_roots(&roots_in(&dir, &["Anime"]), None);
+            let resolved = resolve_roots(
+                &roots_in(&dir, &["Anime"]),
+                &crate::config::Config::default().roots.video_extensions,
+                None,
+            );
             let real = normalize(&dir.path().join(case.file), None);
             assert_eq!(
                 is_under_a_tracked_root(&real, &resolved),
@@ -1019,9 +1069,15 @@ mod tests {
                 want: Some(("/m/A/R", "Monster")),
             },
             SeriesCase {
-                name: "loose_file",
+                name: "loose_video_is_its_own_series",
                 roots: &["/m/A"],
                 logged: "/m/A/loose.mkv",
+                want: Some(("/m/A", "loose.mkv")),
+            },
+            SeriesCase {
+                name: "loose_non_video_file",
+                roots: &["/m/A"],
+                logged: "/m/A/readme.txt",
                 want: None,
             },
             SeriesCase {
@@ -1057,7 +1113,11 @@ mod tests {
         ];
         for case in cases {
             let roots: Vec<String> = case.roots.iter().map(|r| r.to_string()).collect();
-            let resolved = resolve_roots(&roots, Some(Path::new("/home/u")));
+            let resolved = resolve_roots(
+                &roots,
+                &crate::config::Config::default().roots.video_extensions,
+                Some(Path::new("/home/u")),
+            );
             let want = case
                 .want
                 .map(|(root, series)| (root.to_string(), series.to_string()));

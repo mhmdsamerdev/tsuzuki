@@ -170,7 +170,11 @@ fn exclude_with_home(
     let relative_str = relative_path.to_string_lossy().into_owned();
 
     if relative_path.components().count() == 1
-        && !series::is_series_dir(&resolved, &tracked_real_paths(config, home))
+        && !series::is_series_dir(
+            &resolved,
+            &tracked_real_paths(config, home),
+            &config.roots.video_extensions,
+        )
         && resolved.is_dir()
     {
         return Err(ExcludeError::TrackedRoot {
@@ -305,8 +309,11 @@ pub fn suggest_candidates(config: &Config, home: Option<&Path>) -> Vec<Candidate
 
     for root in &config.roots.paths {
         let expanded_root = expand_tilde(Path::new(root), home);
-        let Ok(series_list) = series::series_in_root(&expanded_root, &tracked_root_real_paths)
-        else {
+        let Ok(series_list) = series::series_in_root(
+            &expanded_root,
+            &tracked_root_real_paths,
+            &config.roots.video_extensions,
+        ) else {
             continue;
         };
         let excluded = excluded_paths_for_root(config, root, home);
@@ -476,7 +483,7 @@ mod tests {
                 ..Case::default()
             },
             Case {
-                name: "loose file at depth 1 is not a series",
+                name: "loose video at depth 1 is excluded as a one-episode series",
                 files: &["Anime/loose-clip.mkv"],
                 path: "loose-clip.mkv",
                 want: excluded(A, "loose-clip.mkv"),
