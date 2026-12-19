@@ -44,8 +44,8 @@ pub enum ExcludeError {
         relative_path: String,
         matches: Vec<Match>,
     },
-    /// The path is a depth-1 directory, i.e. a whole series; untrack or
-    /// drop it instead.
+    /// The path is a depth-1 directory or video file, i.e. a whole series;
+    /// untrack or drop it instead.
     WholeSeries { relative_path: String },
     /// The path is a depth-1 directory that is itself a tracked root.
     TrackedRoot { relative_path: String },
@@ -74,7 +74,7 @@ impl fmt::Display for ExcludeError {
             ExcludeError::WholeSeries { relative_path } => write!(
                 f,
                 "cannot exclude \"{relative_path}\" — it's an entire series (a depth-1 \
-                 directory). To set it aside, use `tsuzuki drop`; to skip files inside it, exclude those paths instead."
+                 directory or video file). To set it aside, use `tsuzuki drop`; to skip files inside it, exclude those paths instead."
             ),
             ExcludeError::TrackedRoot { relative_path } => write!(
                 f,
@@ -195,7 +195,7 @@ fn exclude_with_home(
         });
     }
 
-    if is_whole_series_exclusion(relative_path, &resolved) {
+    if is_whole_series_exclusion(relative_path, &resolved, &config.roots.video_extensions) {
         return Err(ExcludeError::WholeSeries {
             relative_path: relative_str,
         });
@@ -225,9 +225,14 @@ fn exclude_with_home(
     })
 }
 
-/// True for a depth-1 directory, which is a whole series.
-fn is_whole_series_exclusion(relative_path: &Path, resolved: &Path) -> bool {
-    relative_path.components().count() == 1 && resolved.is_dir()
+/// True for a depth-1 directory or video file, which is a whole series.
+fn is_whole_series_exclusion(
+    relative_path: &Path,
+    resolved: &Path,
+    video_extensions: &[String],
+) -> bool {
+    relative_path.components().count() == 1
+        && (resolved.is_dir() || series::is_video_file(resolved, video_extensions))
 }
 
 /// Every tracked root under which `relative_path` exists on disk, following
@@ -483,11 +488,18 @@ mod tests {
                 ..Case::default()
             },
             Case {
-                name: "loose video at depth 1 is excluded as a one-episode series",
+                name: "loose video at depth 1 is a whole series",
                 files: &["Anime/loose-clip.mkv"],
                 path: "loose-clip.mkv",
-                want: excluded(A, "loose-clip.mkv"),
-                exclusions: &[(A, "loose-clip.mkv")],
+                want: whole_series("loose-clip.mkv"),
+                ..Case::default()
+            },
+            Case {
+                name: "loose non-video file at depth 1 is a plain path exclusion",
+                files: &["Anime/notes.txt"],
+                path: "notes.txt",
+                want: excluded(A, "notes.txt"),
+                exclusions: &[(A, "notes.txt")],
                 ..Case::default()
             },
             Case {
