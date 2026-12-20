@@ -26,22 +26,30 @@ pub struct SeriesOverview {
     pub season_number: Option<u32>,
     pub position_seconds: Option<f64>,
     pub file_count: usize,
+    /// The series is a video file directly under its root.
+    pub loose_video: bool,
 }
 
 impl SeriesOverview {
-    /// `ep. 1`, or `S02E01` past season 1; `None` without an episode.
+    /// `ep. 1`, or `S02E01` past season 1; `None` without an episode or for a
+    /// loose video, which is the whole series.
     pub fn episode_label(&self) -> Option<String> {
+        if self.loose_video {
+            return None;
+        }
         self.episode_number
             .map(|ep| anitomy::episode_label(self.season_number, ep))
     }
 
     /// What follows the name in a listing: the file count, or `ani-cli` for a
-    /// series that has no files.
-    pub fn size_label(&self) -> String {
-        if self.root == ani_cli::ROOT {
-            ani_cli::SOURCE_ARG.to_string()
+    /// series that has no files; `None` for a loose video.
+    pub fn size_label(&self) -> Option<String> {
+        if self.loose_video {
+            None
+        } else if self.root == ani_cli::ROOT {
+            Some(ani_cli::SOURCE_ARG.to_string())
         } else {
-            format!("{} files", self.file_count)
+            Some(format!("{} files", self.file_count))
         }
     }
 }
@@ -76,26 +84,39 @@ pub fn all_series(
         let excluded = exclude::excluded_paths_for_root(config, root, home);
 
         for s in series_list {
-            let file_count = if count_files {
+            let files = if count_files {
                 series::ordered_episodes_excluding(
                     &s.path,
                     &config.roots.video_extensions,
                     &excluded,
                 )
-                .map(|files| files.len())
-                .unwrap_or(0)
+                .unwrap_or_default()
             } else {
-                0
+                Vec::new()
             };
 
             let record = state.find(root, &s.name);
-            overviews.push(overview_for(root, &s.name, record, file_count));
+            let loose_video = files == [s.path.clone()]
+                || record.is_some_and(|r| r.current_relative_path == s.name);
+            overviews.push(overview_for(
+                root,
+                &s.name,
+                record,
+                files.len(),
+                loose_video,
+            ));
         }
     }
 
     if config.ani_cli.enabled {
         for record in state.series.iter().filter(|r| r.root == ani_cli::ROOT) {
-            overviews.push(overview_for(ani_cli::ROOT, &record.name, Some(record), 0));
+            overviews.push(overview_for(
+                ani_cli::ROOT,
+                &record.name,
+                Some(record),
+                0,
+                false,
+            ));
         }
     }
 
@@ -107,6 +128,7 @@ fn overview_for(
     name: &str,
     record: Option<&SeriesRecord>,
     file_count: usize,
+    loose_video: bool,
 ) -> SeriesOverview {
     match record {
         Some(r) => SeriesOverview {
@@ -117,6 +139,7 @@ fn overview_for(
             season_number: r.season_number,
             position_seconds: Some(r.position_seconds),
             file_count,
+            loose_video,
         },
         None => SeriesOverview {
             root: root.to_string(),
@@ -126,6 +149,7 @@ fn overview_for(
             season_number: None,
             position_seconds: None,
             file_count,
+            loose_video,
         },
     }
 }
@@ -180,7 +204,13 @@ pub fn in_progress_series(
                 &config.roots.video_extensions,
                 &mut normalizer,
             ) {
-                overviews.push(overview_for(root, &record.name, Some(record), 0));
+                overviews.push(overview_for(
+                    root,
+                    &record.name,
+                    Some(record),
+                    0,
+                    record.current_relative_path == record.name,
+                ));
             }
         }
     }
@@ -191,7 +221,13 @@ pub fn in_progress_series(
             .iter()
             .filter(|r| r.root == ani_cli::ROOT && r.status == Status::InProgress)
         {
-            overviews.push(overview_for(ani_cli::ROOT, &record.name, Some(record), 0));
+            overviews.push(overview_for(
+                ani_cli::ROOT,
+                &record.name,
+                Some(record),
+                0,
+                false,
+            ));
         }
     }
 
@@ -287,14 +323,14 @@ pub fn eligible_for_start(overviews: &[SeriesOverview]) -> Vec<SeriesOverview> {
 /// `"Apothecary Diaries — Start (12 files)"`.
 pub fn start_line(overview: &SeriesOverview) -> String {
     let word = start_display_word(overview.status);
-    match (overview.status, overview.episode_label()) {
-        (Some(Status::Paused), Some(ep)) => format!(
-            "{} — {} ({ep}, {})",
-            overview.name,
-            word,
-            overview.size_label()
-        ),
-        _ => format!("{} — {} ({})", overview.name, word, overview.size_label()),
+    let ep = overview
+        .episode_label()
+        .filter(|_| overview.status == Some(Status::Paused));
+    let detail: Vec<String> = [ep, overview.size_label()].into_iter().flatten().collect();
+    if detail.is_empty() {
+        format!("{} — {}", overview.name, word)
+    } else {
+        format!("{} — {} ({})", overview.name, word, detail.join(", "))
     }
 }
 
@@ -311,6 +347,7 @@ mod tests {
             season_number: None,
             position_seconds: None,
             file_count: 1,
+            loose_video: false,
         }
     }
 
@@ -342,7 +379,7 @@ mod tests {
             mal_episode_awareness: None,
             season_number: Some(2),
         };
-        let o = overview_for("~/Anime", "Bakuman", Some(&record), 3);
+        let o = overview_for("~/Anime", "Bakuman", Some(&record), 3, false);
         assert_eq!(o.season_number, Some(2));
         assert_eq!(o.episode_label(), Some("S02E01".to_string()));
     }
@@ -576,6 +613,7 @@ mod tests {
             season_number: None,
             position_seconds: Some(100.0),
             file_count: 0,
+            loose_video: false,
         };
         assert_eq!(
             in_progress_series(&config, &state, None),
@@ -637,7 +675,7 @@ mod tests {
             mal_episode_awareness: None,
             season_number: None,
         };
-        let o = overview_for("~/Anime", "No Numbers", Some(&record), 3);
+        let o = overview_for("~/Anime", "No Numbers", Some(&record), 3, false);
         assert_eq!(o.episode_number, Some(2));
     }
 
@@ -776,6 +814,7 @@ mod tests {
             season_number: None,
             position_seconds: Some(300.0),
             file_count: 0,
+            loose_video: false,
         }
     }
 
@@ -839,14 +878,26 @@ mod tests {
     }
 
     #[test]
+    fn loose_video_has_no_episode_label_or_size_in_its_start_line() {
+        let mut movie = overview("Movie.mkv", Some(Status::Paused));
+        movie.episode_number = Some(1);
+        movie.loose_video = true;
+        assert_eq!(movie.episode_label(), None);
+        assert_eq!(movie.size_label(), None);
+        assert_eq!(start_line(&movie), "Movie.mkv — Resume");
+        movie.status = None;
+        assert_eq!(start_line(&movie), "Movie.mkv — Start");
+    }
+
+    #[test]
     fn size_label_is_the_file_count_for_folders_and_ani_cli_for_streams() {
         let mut folder = overview("Monster", None);
         folder.file_count = 74;
 
-        assert_eq!(folder.size_label(), "74 files");
+        assert_eq!(folder.size_label(), Some("74 files".to_string()));
         assert_eq!(
             ani_overview("Blue Lock", Status::Paused).size_label(),
-            "ani-cli"
+            Some("ani-cli".to_string())
         );
     }
 

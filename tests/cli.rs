@@ -1590,7 +1590,7 @@ fn a_loose_video_under_a_root_is_a_one_episode_series_that_lists_and_resumes() {
     // A video file is a series named verbatim; other files are not.
     assert_eq!(
         run_ok(home, &["list"]),
-        "Never started:\n  Linked.mkv (1 files)\n  Movie.mkv (1 files)\n  Other.mkv (1 files)\n  Show (1 files)\n"
+        "Never started:\n  Linked.mkv\n  Movie.mkv\n  Other.mkv\n  Show (1 files)\n"
     );
 
     // mpv logged the file as typed, through the link and directly.
@@ -1599,19 +1599,19 @@ fn a_loose_video_under_a_root_is_a_one_episode_series_that_lists_and_resumes() {
     write_quit_entry(home, "e3", &anime.join("notes.txt"), 600.0);
     assert_eq!(
         run_ok(home, &["list"]),
-        "In progress:\n  Linked.mkv — ep. 1 (05:00) (1 files)\n  Movie.mkv — ep. 1 (10:00) (1 files)\n\nNever started:\n  Other.mkv (1 files)\n  Show (1 files)\n"
+        "In progress:\n  Linked.mkv (05:00)\n  Movie.mkv (10:00)\n\nNever started:\n  Other.mkv\n  Show (1 files)\n"
     );
     assert_eq!(
         run_ok(home, &["resume", "Movie.mkv"]),
-        "→ Resuming \"Movie.mkv\" — episode 1 (10:00)\n  → Movie.mkv\n"
+        "→ Resuming \"Movie.mkv\" (10:00)\n"
     );
     assert_eq!(
         run_ok(home, &["start", "Other.mkv"]),
-        "→ Starting \"Other.mkv\" — episode 1 (00:00)\n  → Other.mkv\n"
+        "→ Starting \"Other.mkv\" (00:00)\n"
     );
     run_ok(home, &["pause", "Movie.mkv"]);
     assert_eq!(
         run_ok(home, &["list"]),
-        "In progress:\n  Linked.mkv — ep. 1 (05:00) (1 files)\n\nPaused:\n  Movie.mkv — ep. 1 (10:00) (1 files)\n\nNever started:\n  Other.mkv (1 files)\n  Show (1 files)\n"
+        "In progress:\n  Linked.mkv (05:00)\n\nPaused:\n  Movie.mkv (10:00)\n\nNever started:\n  Other.mkv\n  Show (1 files)\n"
     );
 }

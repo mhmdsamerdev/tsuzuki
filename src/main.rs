@@ -630,18 +630,20 @@ fn play_series(
             }
             match launch::resume_playback(mpv, &target.file, target.position_seconds) {
                 Ok(()) => {
-                    let line = if lost.is_some() {
-                        format!("→ Starting \"{name}\" from the first episode")
-                    } else {
-                        format!("→ {verb} \"{name}\"")
-                    };
-                    println!(
-                        "{line} — {} ({})",
-                        anitomy::episode_phrase(target.season, target.episode_number),
-                        format_timestamp(target.position_seconds),
-                    );
                     let series_dir = roots::expand_tilde(Path::new(root), home).join(name);
-                    println!("  → {}", relative_to_series(&target.file, &series_dir));
+                    let timestamp = format_timestamp(target.position_seconds);
+                    if target.file == series_dir {
+                        println!("→ {verb} \"{name}\" ({timestamp})");
+                    } else {
+                        let line = if lost.is_some() {
+                            format!("→ Starting \"{name}\" from the first episode")
+                        } else {
+                            format!("→ {verb} \"{name}\"")
+                        };
+                        let episode = anitomy::episode_phrase(target.season, target.episode_number);
+                        println!("{line} — {episode} ({timestamp})");
+                        println!("  → {}", relative_to_series(&target.file, &series_dir));
+                    }
                     match lost {
                         Some(_) => reset_lost_record(state, state_path, root, name, &target, home),
                         None => ExitCode::SUCCESS,
@@ -1023,8 +1025,11 @@ fn position_suffix(o: &overview::SeriesOverview) -> String {
     }
 }
 
-/// `Name — ep. 9`, plus ` (mm:ss)` when the saved position is past 0:00.
+/// `Name — ep. 9` (just `Name` for a loose video), plus ` (mm:ss)` when the saved position is past 0:00.
 fn status_line(o: &overview::SeriesOverview) -> String {
+    if o.loose_video {
+        return format!("{}{}", o.name, position_suffix(o));
+    }
     let ep = o
         .episode_label()
         .unwrap_or_else(|| "unknown episode".to_string());
@@ -1112,7 +1117,11 @@ fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
                     Some(Status::InProgress | Status::Paused) => position_suffix(o),
                     Some(Status::Dropped | Status::Completed) | None => String::new(),
                 };
-                format!("  {}{ep}{pos} ({})", o.name, o.size_label())
+                let size = o
+                    .size_label()
+                    .map(|size| format!(" ({size})"))
+                    .unwrap_or_default();
+                format!("  {}{ep}{pos}{size}", o.name)
             })
             .collect();
         if multi_route {
@@ -2006,6 +2015,7 @@ mod tests {
             season_number: None,
             position_seconds: position,
             file_count: 74,
+            loose_video: false,
         }
     }
 
@@ -2028,6 +2038,11 @@ mod tests {
             status_line(&status_overview(None, Some(90.0))),
             "Monster — unknown episode (01:30)"
         );
+        // A loose video is the whole series: no episode label.
+        let mut movie = status_overview(Some(1), Some(600.0));
+        movie.name = "Movie.mkv".to_string();
+        movie.loose_video = true;
+        assert_eq!(status_line(&movie), "Movie.mkv (10:00)");
     }
 
     #[test]
