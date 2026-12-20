@@ -108,4 +108,4 @@ Few tests you can trust beat many you can't. A failing test must mean something,
 - NEVER `git tag`. Tags trigger GitHub/PyPI releases; the maintainer does that manually.
 
 ## CHANGELOG.md
-Every user-visible change gets one very short bullet under `## [Unreleased]`.
+Every user-visible change gets one very short bullet under `## [Unreleased]`, unless it only adjusts something already listed there (not yet released).
