@@ -11,8 +11,8 @@ use crate::ani_cli;
 use crate::anitomy;
 use crate::config::Config;
 use crate::exclude;
-use crate::roots::{Normalizer, expand_tilde, normalize, tracked_real_paths};
-use crate::series;
+use crate::roots::{Normalizer, expand_tilde, normalize};
+use crate::series::{self, Reach};
 use crate::state::{SeriesRecord, State, Status};
 
 /// One tracked series' display state. `status: None` means never started
@@ -57,31 +57,33 @@ impl SeriesOverview {
 /// Every series under every tracked root, matched against `state`.
 /// A root that can't be read (unmounted, permission denied) is skipped.
 /// Series folders are walked for `file_count` only when `count_files`; callers
-/// that never show it pass `false` and get 0.
+/// that never show it pass `false` and get 0. Series outside `reach` are left out
+/// without being looked up.
 pub fn all_series(
     config: &Config,
     state: &State,
     home: Option<&Path>,
     count_files: bool,
+    reach: Reach,
 ) -> Vec<SeriesOverview> {
     let mut overviews = Vec::new();
-    let tracked_root_real_paths: Vec<_> = config
-        .roots
-        .paths
+    let roots = roots_within(config, reach);
+    let tracked_root_real_paths: Vec<_> = roots
         .iter()
         .map(|r| normalize(Path::new(r), home))
         .collect();
 
-    for root in &config.roots.paths {
+    for root in roots {
         let expanded_root = expand_tilde(Path::new(root), home);
-        let Ok(series_list) = series::series_in_root(
+        let Ok(series_list) = series::series_in_root_where(
             &expanded_root,
             &tracked_root_real_paths,
             &config.roots.video_extensions,
+            |path| reach == Reach::Everything || !series::is_linked(path),
         ) else {
             continue;
         };
-        let excluded = exclude::excluded_paths_for_root(config, root, home);
+        let excluded = exclude::excluded_paths_within(config, root, home, reach);
 
         for s in series_list {
             let files = if count_files {
@@ -121,6 +123,14 @@ pub fn all_series(
     }
 
     overviews
+}
+
+/// The tracked roots `reach` may look into.
+fn roots_within(config: &Config, reach: Reach) -> &[String] {
+    match reach {
+        Reach::AniCli => &[],
+        Reach::Unlinked | Reach::Everything => &config.roots.paths,
+    }
 }
 
 fn overview_for(
@@ -179,17 +189,23 @@ pub fn sorted_for_list(mut overviews: Vec<SeriesOverview>) -> Vec<SeriesOverview
 /// The in-progress series of [`all_series`], in its order, found from the
 /// records alone: each is checked on disk with [`series::is_series_dir_with`]
 /// instead of listing every series folder, so a library on a sleeping drive
-/// is only touched for the series being resumed.
+/// is only touched for the series being resumed. Series outside `reach` are
+/// left out without being looked up.
 pub fn in_progress_series(
     config: &Config,
     state: &State,
     home: Option<&Path>,
+    reach: Reach,
 ) -> Vec<SeriesOverview> {
-    let tracked_root_real_paths = tracked_real_paths(config, home);
+    let roots = roots_within(config, reach);
+    let tracked_root_real_paths: Vec<_> = roots
+        .iter()
+        .map(|root| normalize(Path::new(root), home))
+        .collect();
     let mut normalizer = Normalizer::new(home);
     let mut overviews = Vec::new();
 
-    for root in &config.roots.paths {
+    for root in roots {
         let expanded_root = expand_tilde(Path::new(root), home);
         let mut records: Vec<&SeriesRecord> = state
             .series
@@ -198,12 +214,15 @@ pub fn in_progress_series(
             .collect();
         records.sort_by(|a, b| natord::compare(&a.name, &b.name));
         for record in records {
-            if series::is_series_dir_with(
-                &expanded_root.join(&record.name),
-                &tracked_root_real_paths,
-                &config.roots.video_extensions,
-                &mut normalizer,
-            ) {
+            let path = expanded_root.join(&record.name);
+            if (reach == Reach::Everything || !series::is_linked(&path))
+                && series::is_series_dir_with(
+                    &path,
+                    &tracked_root_real_paths,
+                    &config.roots.video_extensions,
+                    &mut normalizer,
+                )
+            {
                 overviews.push(overview_for(
                     root,
                     &record.name,
@@ -498,10 +517,16 @@ mod tests {
         config.roots.paths.push(root.to_string_lossy().into_owned());
 
         let counted = |count_files| {
-            all_series(&config, &State::default(), None, count_files)
-                .iter()
-                .map(|o| (o.name.clone(), o.file_count))
-                .collect::<Vec<_>>()
+            all_series(
+                &config,
+                &State::default(),
+                None,
+                count_files,
+                Reach::Everything,
+            )
+            .iter()
+            .map(|o| (o.name.clone(), o.file_count))
+            .collect::<Vec<_>>()
         };
         assert_eq!(counted(true), vec![("Monster".to_string(), 2)]);
         assert_eq!(counted(false), vec![("Monster".to_string(), 0)]);
@@ -551,7 +576,7 @@ mod tests {
             mal_links: Vec::new(),
         };
 
-        let overviews = all_series(&config, &state, None, true);
+        let overviews = all_series(&config, &state, None, true, Reach::Everything);
         assert_eq!(overviews.len(), 2);
 
         let monster = overviews.iter().find(|o| o.name == "Monster").unwrap();
@@ -616,7 +641,7 @@ mod tests {
             loose_video: false,
         };
         assert_eq!(
-            in_progress_series(&config, &state, None),
+            in_progress_series(&config, &state, None, Reach::Everything),
             vec![
                 live(&anime, "Alpha"),
                 live(&anime, "Zed"),
@@ -652,7 +677,7 @@ mod tests {
             series: vec![],
             mal_links: Vec::new(),
         };
-        let overviews = all_series(&config, &state, None, true);
+        let overviews = all_series(&config, &state, None, true, Reach::Everything);
 
         let names: Vec<_> = overviews.iter().map(|o| o.name.as_str()).collect();
         assert_eq!(names.iter().filter(|n| **n == "Rewatches").count(), 0);
@@ -826,11 +851,14 @@ mod tests {
         };
         let mut config = Config::default();
 
-        assert_eq!(all_series(&config, &state, None, true), Vec::new());
+        assert_eq!(
+            all_series(&config, &state, None, true, Reach::Everything),
+            Vec::new()
+        );
 
         config.ani_cli.enabled = true;
         assert_eq!(
-            all_series(&config, &state, None, true),
+            all_series(&config, &state, None, true, Reach::Everything),
             vec![ani_overview("Blue Lock", Status::Paused)]
         );
     }
@@ -841,7 +869,7 @@ mod tests {
         config.ani_cli.enabled = true;
 
         assert_eq!(
-            all_series(&config, &State::default(), None, true),
+            all_series(&config, &State::default(), None, true, Reach::Everything),
             Vec::new()
         );
     }
@@ -911,5 +939,65 @@ mod tests {
             route_display(&[ani_cli::ROOT, "~/ani-cli"]),
             vec!["ani-cli://".to_string(), "~/ani-cli".to_string()]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn listings_leave_out_series_beyond_their_reach() {
+        use crate::testutil::tempdir;
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let (root, storage) = (dir.path().join("Anime"), dir.path().join("Storage"));
+        for folder in [
+            root.join("Plain"),
+            root.join("Linked Season"),
+            storage.join("S"),
+        ] {
+            fs::create_dir_all(&folder).unwrap();
+            fs::File::create(folder.join("ep01.mkv")).unwrap();
+        }
+        symlink(storage.join("S"), root.join("Linked")).unwrap();
+        symlink(storage.join("S"), root.join("Linked Season/S01")).unwrap();
+        symlink(storage.join("gone"), root.join("Dead")).unwrap();
+
+        let mut config = Config::default();
+        config.roots.paths.push(root.to_string_lossy().into_owned());
+        config.ani_cli.enabled = true;
+        let record = |root: &str, name: &str| SeriesRecord {
+            root: root.to_string(),
+            name: name.to_string(),
+            status: Status::InProgress,
+            current_relative_path: format!("{name}/ep01.mkv"),
+            position_seconds: 100.0,
+            episode_number: Some(1),
+            updated_at: 1,
+            mal_episode_awareness: None,
+            season_number: None,
+        };
+        let mut state = State::default();
+        for name in ["Dead", "Linked", "Linked Season", "Plain"] {
+            state.series.push(record(&config.roots.paths[0], name));
+        }
+        state.series.push(record(ani_cli::ROOT, "Show"));
+
+        let cases: [(Reach, &[&str]); 3] = [
+            (Reach::AniCli, &["Show"]),
+            (Reach::Unlinked, &["Plain", "Show"]),
+            (
+                Reach::Everything,
+                &["Linked", "Linked Season", "Plain", "Show"],
+            ),
+        ];
+        for (reach, want) in cases {
+            for listed in [
+                in_progress_series(&config, &state, None, reach),
+                all_series(&config, &state, None, true, reach),
+            ] {
+                let names: Vec<_> = listed.iter().map(|o| o.name.as_str()).collect();
+                assert_eq!(names, want, "{reach:?}");
+            }
+        }
     }
 }

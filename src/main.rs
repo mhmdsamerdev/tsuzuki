@@ -6,6 +6,7 @@ mod doctor;
 mod exclude;
 mod http;
 mod launch;
+mod live;
 mod mal;
 mod mpv;
 mod overview;
@@ -25,11 +26,14 @@ mod update;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::Arc;
 
 use clap::Parser;
 
 use cli::{Cli, Command, ConfigCommand, SyncCommand};
 use config::Config;
+use overview::SeriesOverview;
+use series::Reach;
 use state::{SeriesRecord, State, Status};
 
 fn main() -> ExitCode {
@@ -472,26 +476,176 @@ fn reconcile_state(
     state_path: &Path,
     home: Option<&Path>,
 ) -> Result<State, ExitCode> {
-    let mut state = state::read(state_path).map_err(|e| {
+    let mut state = read_state(state_path)?;
+
+    let before = state.clone();
+    {
+        let _notice = live::Notice::after(live::GRACE);
+        reconcile::reconcile(config, &mut state, home, Reach::Everything);
+    }
+
+    if state != before {
+        state::write(state_path, &state).map_err(|e| write_failed(state_path, &e))?;
+    }
+
+    Ok(state)
+}
+
+fn read_state(state_path: &Path) -> Result<State, ExitCode> {
+    state::read(state_path).map_err(|e| {
         fail(&format!(
             "could not read state at {}: {e}",
             state_path.display()
         ))
-    })?;
+    })
+}
 
-    let before = state.clone();
-    reconcile::reconcile(config, &mut state, home);
+fn write_failed(state_path: &Path, e: &std::io::Error) -> ExitCode {
+    fail(&format!(
+        "could not write state at {}: {e}",
+        state_path.display()
+    ))
+}
 
-    if state != before {
-        state::write(state_path, &state).map_err(|e| {
-            fail(&format!(
-                "could not write state at {}: {e}",
-                state_path.display()
-            ))
-        })?;
+/// The series a command shows, from reconciled state, as far as `Reach` goes.
+type Listing = fn(&Config, &State, Option<&Path>, Reach) -> Vec<SeriesOverview>;
+
+/// [`reconcile_state`] plus the command's `listing`. With `live` it returns
+/// early with what is ready when the rest waits on a slow drive.
+fn load(
+    listing: Listing,
+    config: &Config,
+    state_path: &Path,
+    home: Option<&Path>,
+    live: bool,
+) -> Result<live::Loading, ExitCode> {
+    let saved = read_state(state_path)?;
+    let (config, home, before) = (config.clone(), home.map(Path::to_path_buf), saved.clone());
+    let lookup = move |reach| {
+        let mut state = before.clone();
+        reconcile::reconcile(&config, &mut state, home.as_deref(), reach);
+        let items = listing(&config, &state, home.as_deref(), reach);
+        live::Snapshot {
+            state,
+            items,
+            reach,
+        }
+    };
+    let mut loading = live::Loading::start(Arc::new(lookup), saved, state_path, live);
+    check_saved(&mut loading, state_path)?;
+    Ok(loading)
+}
+
+/// Fails if the last write of the reconciled state did.
+fn check_saved(loading: &mut live::Loading, state_path: &Path) -> Result<(), ExitCode> {
+    match loading.take_save_error() {
+        Some(e) => Err(write_failed(state_path, &e)),
+        None => Ok(()),
+    }
+}
+
+/// What `resume` and `start` do differently in [`play_command`].
+struct PlayCommand {
+    name: &'static str,
+    /// The verb for a series named on the command line.
+    named_verb: &'static str,
+    verb: fn(&SeriesOverview) -> &'static str,
+    listing: Listing,
+    prompt: &'static str,
+    label: fn(&SeriesOverview) -> String,
+}
+
+/// Loads the series of `command`, plays the one named by `series`/`root`, or
+/// picks from a list that is still growing. `Continue` hands over the finished
+/// list and its scope when nothing had to be shown early.
+fn play_command(
+    command: &PlayCommand,
+    series: Option<String>,
+    root: Option<&Path>,
+    config: &Config,
+    state_path: &Path,
+    home: Option<&Path>,
+    is_tty: bool,
+) -> ControlFlow<ExitCode, (live::Loading, launch::Launch, Option<String>)> {
+    let live = is_tty && console::Term::stderr().is_term();
+    let has_target = series.is_some() || root.is_some();
+    // A named series is played without showing the list, unless the name is a root's.
+    let may_list = series.as_deref().is_none_or(|name| {
+        root.is_none()
+            && (name == ani_cli::SOURCE_ARG
+                || config
+                    .roots
+                    .paths
+                    .iter()
+                    .any(|r| roots::root_folder_name(r).as_deref() == Some(name)))
+    });
+    let listing: Listing = if may_list {
+        command.listing
+    } else {
+        |_, _, _, _| Vec::new()
+    };
+    let ready = load(listing, config, state_path, home, live).and_then(|mut loading| {
+        if has_target {
+            let roots: Vec<PathBuf> = config
+                .roots
+                .paths
+                .iter()
+                .map(|r| roots::expand_tilde(Path::new(r), home))
+                .collect();
+            loading.wait_for_target(series.as_deref(), &roots);
+            loading.save();
+            check_saved(&mut loading, state_path)?;
+        }
+        Ok((loading, launch_target(config, state_path, home)?))
+    });
+    let (mut loading, mpv) = match ready {
+        Ok(v) => v,
+        Err(code) => return ControlFlow::Break(code),
+    };
+
+    let scope = resolve_scope(
+        series,
+        root,
+        config,
+        loading.state(),
+        state_path,
+        &mpv,
+        home,
+        command.name,
+        command.named_verb,
+    )?;
+    loading.limit_to(scope.clone());
+    loading.wait_for_any();
+    if let Err(code) = check_saved(&mut loading, state_path) {
+        return ControlFlow::Break(code);
+    }
+    if loading.is_complete() {
+        return ControlFlow::Continue((loading, mpv, scope));
     }
 
-    Ok(state)
+    let many_sources = config.roots.paths.len() + usize::from(config.ani_cli.enabled) > 1;
+    let (mut loading, picked) = loading.pick(
+        command.prompt,
+        many_sources,
+        command.label,
+        |prompt, rows, updates| picker::interactive_select(prompt, rows, Some(updates)),
+    );
+    if let Err(code) = check_saved(&mut loading, state_path) {
+        return ControlFlow::Break(code);
+    }
+    ControlFlow::Break(match picked {
+        Some(o) => play_series(
+            config,
+            loading.state(),
+            state_path,
+            &mpv,
+            &o.root,
+            &o.name,
+            home,
+            (command.verb)(&o),
+        ),
+        None => ExitCode::FAILURE,
+    })
 }
 
 /// Resolves the mpv `resume`/`start` launch and refuses when its
@@ -864,10 +1018,6 @@ fn resolve_scope(
     }
 }
 
-fn in_scope(scope: &Option<String>, root: &str) -> bool {
-    scope.as_deref().is_none_or(|s| s == root)
-}
-
 /// A scoped root as shown in messages: its folder name.
 fn scope_label(root: &str) -> String {
     overview::route_display(&[root]).remove(0)
@@ -948,37 +1098,27 @@ fn resume_command(
     home: Option<&Path>,
     is_tty: bool,
 ) -> ExitCode {
-    let state = match reconcile_state(config, state_path, home) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let command = PlayCommand {
+        name: "resume",
+        named_verb: "Resuming",
+        verb: |_| "Resuming",
+        listing: in_progress_listing,
+        prompt: "Resume which series?",
+        label: status_line,
     };
-    let mpv = match launch_target(config, state_path, home) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-
-    let scope = match resolve_scope(
+    let (loading, mpv, scope) = match play_command(
+        &command,
         series,
         root.as_deref(),
         config,
-        &state,
         state_path,
-        &mpv,
         home,
-        "resume",
-        "Resuming",
+        is_tty,
     ) {
         ControlFlow::Break(code) => return code,
-        ControlFlow::Continue(scope) => scope,
+        ControlFlow::Continue(v) => v,
     };
-
-    let in_progress: Vec<_> = overview::group_by_root(
-        overview::in_progress_series(config, &state, home)
-            .into_iter()
-            .filter(|o| in_scope(&scope, &o.root))
-            .collect(),
-        &config.roots.paths,
-    );
+    let (state, in_progress) = (loading.state(), loading.items());
 
     match in_progress.len() {
         // Nothing in progress falls through to `start`, unless a root was asked for.
@@ -989,22 +1129,22 @@ fn resume_command(
         1 => {
             let o = &in_progress[0];
             play_series(
-                config, &state, state_path, &mpv, &o.root, &o.name, home, "Resuming",
+                config, state, state_path, &mpv, &o.root, &o.name, home, "Resuming",
             )
         }
         _ => {
             let outcome = picker::pick(
-                &in_progress,
-                status_line,
+                in_progress,
+                command.label,
                 |o| o.root.as_str(),
                 is_tty,
-                "Resume which series?",
+                command.prompt,
                 |line| println!("{line}"),
-                picker::interactive_select,
+                |prompt, rows| picker::interactive_select(prompt, rows, None),
             );
             match outcome {
                 picker::PickerOutcome::Selected(o) => play_series(
-                    config, &state, state_path, &mpv, &o.root, &o.name, home, "Resuming",
+                    config, state, state_path, &mpv, &o.root, &o.name, home, "Resuming",
                 ),
                 picker::PickerOutcome::Listed => {
                     println!();
@@ -1036,14 +1176,44 @@ fn status_line(o: &overview::SeriesOverview) -> String {
     format!("{} — {ep}{}", o.name, position_suffix(o))
 }
 
+/// Every `in_progress` series, grouped by root.
+fn in_progress_listing(
+    config: &Config,
+    state: &State,
+    home: Option<&Path>,
+    reach: Reach,
+) -> Vec<SeriesOverview> {
+    overview::group_by_root(
+        overview::in_progress_series(config, state, home, reach),
+        &config.roots.paths,
+    )
+}
+
+/// Loads `listing` for a command that only prints it. On a terminal, `lines`
+/// of the ready series are drawn while a slow drive holds up the rest.
+fn load_to_print(
+    listing: Listing,
+    config: &Config,
+    state_path: &Path,
+    home: Option<&Path>,
+    lines: impl Fn(&[SeriesOverview]) -> Vec<String>,
+) -> Result<live::Loading, ExitCode> {
+    let term = console::Term::stdout();
+    let mut loading = load(listing, config, state_path, home, term.is_term())?;
+    loading.preview(&term, lines);
+    check_saved(&mut loading, state_path)?;
+    Ok(loading)
+}
+
 /// `tsuzuki status`: every `in_progress` series.
 fn status_command(config: &Config, state_path: &Path, home: Option<&Path>) -> ExitCode {
-    let state = match reconcile_state(config, state_path, home) {
+    let loading = match load_to_print(in_progress_listing, config, state_path, home, |items| {
+        items.iter().map(status_line).collect()
+    }) {
         Ok(v) => v,
         Err(code) => return code,
     };
-
-    let in_progress = overview::in_progress_series(config, &state, home);
+    let in_progress = loading.items();
 
     if in_progress.is_empty() {
         println!("Nothing in progress.");
@@ -1055,7 +1225,7 @@ fn status_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Ex
         return ExitCode::SUCCESS;
     }
 
-    for o in &in_progress {
+    for o in in_progress {
         println!("{}", status_line(o));
     }
     if in_progress.len() > 1 {
@@ -1067,12 +1237,14 @@ fn status_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Ex
 
 /// `tsuzuki list`: every tracked series, grouped by status.
 fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> ExitCode {
-    let state = match reconcile_state(config, state_path, home) {
+    let listing: Listing = |config, state, home, reach| {
+        overview::sorted_for_list(overview::all_series(config, state, home, true, reach))
+    };
+    let loading = match load_to_print(listing, config, state_path, home, list_lines) {
         Ok(v) => v,
         Err(code) => return code,
     };
-
-    let overviews = overview::sorted_for_list(overview::all_series(config, &state, home, true));
+    let overviews = loading.items();
     if overviews.is_empty() {
         if has_no_sources(config) {
             println!("No tracked folders.");
@@ -1083,6 +1255,14 @@ fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         return ExitCode::SUCCESS;
     }
 
+    for line in list_lines(overviews) {
+        println!("{line}");
+    }
+    ExitCode::SUCCESS
+}
+
+/// The lines of `list`: `overviews` under a header per status.
+fn list_lines(overviews: &[SeriesOverview]) -> Vec<String> {
     const GROUPS: [(Option<Status>, &str); 5] = [
         (Some(Status::InProgress), "In progress"),
         (Some(Status::Paused), "Paused"),
@@ -1093,18 +1273,16 @@ fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
 
     let multi_route = overview::is_multi_route(overviews.iter().map(|o| o.root.as_str()));
 
-    let mut first_group = true;
+    let mut lines = Vec::new();
     for (status, header) in GROUPS {
         let items: Vec<_> = overviews.iter().filter(|o| o.status == status).collect();
         if items.is_empty() {
             continue;
         }
-        if !first_group {
-            println!();
+        if !lines.is_empty() {
+            lines.push(String::new());
         }
-        first_group = false;
-
-        println!("{header}:");
+        lines.push(format!("{header}:"));
         let mut rows: Vec<String> = items
             .iter()
             .map(|o| {
@@ -1128,11 +1306,9 @@ fn list_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
             let routes: Vec<&str> = items.iter().map(|o| o.root.as_str()).collect();
             rows = overview::tag_with_routes(&rows, &routes);
         }
-        for row in rows {
-            println!("{row}");
-        }
+        lines.extend(rows);
     }
-    ExitCode::SUCCESS
+    lines
 }
 
 /// The progress verb `start` prints for a picked series.
@@ -1142,6 +1318,20 @@ fn start_verb(status: Option<Status>) -> &'static str {
         Some(Status::Dropped | Status::Completed) => "Rewatching",
         _ => "Starting",
     }
+}
+
+/// Every series `start` offers, grouped by root.
+fn start_listing(
+    config: &Config,
+    state: &State,
+    home: Option<&Path>,
+    reach: Reach,
+) -> Vec<SeriesOverview> {
+    let overviews = overview::all_series(config, state, home, true, reach);
+    overview::group_by_root(
+        overview::sorted_for_list(overview::eligible_for_start(&overviews)),
+        &config.roots.paths,
+    )
 }
 
 /// `tsuzuki start [series] [--root <root>]`: lists or picks among every
@@ -1154,38 +1344,27 @@ fn start_command(
     home: Option<&Path>,
     is_tty: bool,
 ) -> ExitCode {
-    let state = match reconcile_state(config, state_path, home) {
-        Ok(v) => v,
-        Err(code) => return code,
+    let command = PlayCommand {
+        name: "start",
+        named_verb: "Starting",
+        verb: |o| start_verb(o.status),
+        listing: start_listing,
+        prompt: "Start which one?",
+        label: overview::start_line,
     };
-    let mpv = match launch_target(config, state_path, home) {
-        Ok(v) => v,
-        Err(code) => return code,
-    };
-
-    let scope = match resolve_scope(
+    let (loading, mpv, scope) = match play_command(
+        &command,
         series,
         root.as_deref(),
         config,
-        &state,
         state_path,
-        &mpv,
         home,
-        "start",
-        "Starting",
+        is_tty,
     ) {
         ControlFlow::Break(code) => return code,
-        ControlFlow::Continue(scope) => scope,
+        ControlFlow::Continue(v) => v,
     };
-
-    let overviews = overview::all_series(config, &state, home, true);
-    let eligible = overview::group_by_root(
-        overview::sorted_for_list(overview::eligible_for_start(&overviews))
-            .into_iter()
-            .filter(|o| in_scope(&scope, &o.root))
-            .collect(),
-        &config.roots.paths,
-    );
+    let (state, eligible) = (loading.state(), loading.items());
 
     if eligible.is_empty() {
         return match &scope {
@@ -1204,18 +1383,18 @@ fn start_command(
     println!();
 
     let outcome = picker::pick(
-        &eligible,
-        overview::start_line,
+        eligible,
+        command.label,
         |o| o.root.as_str(),
         is_tty,
-        "Start which one?",
+        command.prompt,
         |line| println!("{line}"),
-        picker::interactive_select,
+        |prompt, rows| picker::interactive_select(prompt, rows, None),
     );
     match outcome {
         picker::PickerOutcome::Selected(o) => play_series(
             config,
-            &state,
+            state,
             state_path,
             &mpv,
             &o.root,
@@ -1488,7 +1667,10 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
     );
 
     // The totals just saved can finish an ani-cli show.
-    reconcile::reconcile(config, &mut state, home);
+    {
+        let _notice = live::Notice::after(live::GRACE);
+        reconcile::reconcile(config, &mut state, home, Reach::Everything);
+    }
 
     let local_advances = sync::apply_synced_progress(config, &mut state, &outcomes, home);
 

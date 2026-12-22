@@ -105,14 +105,20 @@ fn quit_entry(home: &Path, entry_name: &str, source_file: &Path, position_second
 
 fn quit_entry_in(dir: &Path, entry_name: &str, source_file: &Path, position_seconds: f64) {
     fs::create_dir_all(dir).unwrap();
+    let path = dir.join(entry_name);
     fs::write(
-        dir.join(entry_name),
+        &path,
         format!(
             "# {}\nduration=\nposition={position_seconds:.6}\nreason=quit\n",
             source_file.display()
         ),
     )
     .unwrap();
+    // An hour old: an entry from the second its record is written counts as new
+    // again, so every later command would look its file up.
+    let an_hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+    let file = fs::File::options().write(true).open(&path).unwrap();
+    file.set_modified(an_hour_ago).unwrap();
 }
 
 /// Where Flatpak mpv logs.

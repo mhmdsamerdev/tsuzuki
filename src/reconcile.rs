@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::exclude;
 use crate::roots::{Normalizer, expand_tilde};
 use crate::script_log::{self, ScriptLogEntry};
-use crate::series;
+use crate::series::{self, Reach};
 use crate::state::{SeriesRecord, State, Status, now_unix};
 
 /// What a reading says about an episode.
@@ -79,8 +79,10 @@ fn mtime_seconds(entry: &ScriptLogEntry) -> u64 {
 }
 
 /// Reconciles every series that has a record or real activity under a tracked
-/// root. Mutates `state` in place; persisting it is the caller's job.
-pub fn reconcile(config: &Config, state: &mut State, home: Option<&Path>) {
+/// root. Mutates `state` in place; persisting it is the caller's job. Series
+/// outside `reach` keep their record as it is, and their log entries stay new
+/// for the next run.
+pub fn reconcile(config: &Config, state: &mut State, home: Option<&Path>, reach: Reach) {
     let script_log_dirs = script_log::mpv_log_dirs(home);
     // An unreadable history claims nothing; ani-cli records stay as they are.
     let history = if config.ani_cli.enabled {
@@ -90,7 +92,7 @@ pub fn reconcile(config: &Config, state: &mut State, home: Option<&Path>) {
     } else {
         ani_cli::History::default()
     };
-    reconcile_with_inputs(config, state, home, &script_log_dirs, &history);
+    reconcile_with_inputs(config, state, home, &script_log_dirs, &history, reach);
 }
 
 /// [`reconcile_with_inputs`] with no ani-cli history, for the local-folder
@@ -108,6 +110,7 @@ fn reconcile_with_script_log_dirs(
         home,
         script_log_dirs,
         &ani_cli::History::default(),
+        Reach::Everything,
     );
 }
 
@@ -119,6 +122,7 @@ fn reconcile_with_inputs(
     home: Option<&Path>,
     script_log_dirs: &[PathBuf],
     history: &ani_cli::History,
+    reach: Reach,
 ) {
     let resume_seconds = config.thresholds.resume_seconds;
     let completion_remaining_seconds = config.thresholds.completion_remaining_seconds;
@@ -132,8 +136,11 @@ fn reconcile_with_inputs(
         .iter()
         .map(|r| ((r.root.clone(), r.name.clone()), r.updated_at))
         .collect();
-    let resolved =
-        script_log::resolve_roots(&config.roots.paths, &config.roots.video_extensions, home);
+    let roots: &[String] = match reach {
+        Reach::AniCli => &[],
+        Reach::Unlinked | Reach::Everything => &config.roots.paths,
+    };
+    let resolved = script_log::resolve_roots(roots, &config.roots.video_extensions, home);
     // An entry from before its series' record last changed was already
     // applied, so it costs no lookup of its file. The whole second of the
     // update still counts as new: a wrong guess then only costs a walk.
@@ -142,6 +149,23 @@ fn reconcile_with_inputs(
         .iter()
         .map(|r| ((r.root.as_str(), r.name.as_str()), r.updated_at))
         .collect();
+    let linked = std::sync::Mutex::new(BTreeMap::<(String, String), bool>::new());
+    let in_reach = |entry: &ScriptLogEntry| {
+        if reach == Reach::Everything {
+            return true;
+        }
+        let logged = expand_tilde(&entry.source_path, home);
+        let Some(pair) = script_log::textual_series(&resolved, &logged) else {
+            return false;
+        };
+        !*linked
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .entry(pair)
+            .or_insert_with_key(|(root, name)| {
+                series::is_linked(&expand_tilde(Path::new(root), home).join(name))
+            })
+    };
     let folder_exists = std::sync::Mutex::new(BTreeMap::<(String, String), bool>::new());
     let already_applied = |entry: &ScriptLogEntry| {
         let logged = expand_tilde(&entry.source_path, home);
@@ -168,6 +192,7 @@ fn reconcile_with_inputs(
     // An entry below the thresholds changes nothing, so its file is never looked up.
     let scan = script_log::scan_script_log_full(script_log_dirs, &resolved, home, &|entry| {
         classify_entry(entry, resume_seconds, completion_remaining_seconds).is_some()
+            && in_reach(entry)
             && !already_applied(entry)
     });
     let candidates = scan.files;
@@ -177,9 +202,14 @@ fn reconcile_with_inputs(
         if classify_entry(candidate, resume_seconds, completion_remaining_seconds).is_none() {
             continue;
         }
-        if let Some(pair) = classify_root_and_series(&resolved, real_source)
-            .or_else(|| script_log::logged_series(&resolved, &candidate.source_path))
-        {
+        let pair = if reach == Reach::Everything {
+            classify_root_and_series(&resolved, real_source)
+                .or_else(|| script_log::logged_series(&resolved, &candidate.source_path))
+        } else {
+            // `classify_root_and_series` may look up every link of a root.
+            script_log::textual_series(&resolved, &expand_tilde(&candidate.source_path, home))
+        };
+        if let Some(pair) = pair {
             pairs.insert(pair);
         }
     }
@@ -198,6 +228,7 @@ fn reconcile_with_inputs(
             home,
             &tracked_real_roots,
             &mut normalizer,
+            reach,
         );
     }
 
@@ -206,7 +237,19 @@ fn reconcile_with_inputs(
         reconcile_ani_cli(state, &claims, resume_seconds, completion_remaining_seconds);
     }
 
-    apply_idle_auto_pause(state, config.thresholds.auto_pause_days, now_unix());
+    apply_idle_auto_pause(
+        state,
+        config.thresholds.auto_pause_days,
+        now_unix(),
+        |record| match reach {
+            Reach::Everything => true,
+            _ if record.root == ani_cli::ROOT => true,
+            Reach::AniCli => false,
+            Reach::Unlinked => {
+                !series::is_linked(&expand_tilde(Path::new(&record.root), home).join(&record.name))
+            }
+        },
+    );
 
     for record in &mut state.series {
         let unchanged = stamps_before.get(&(record.root.clone(), record.name.clone()))
@@ -376,8 +419,14 @@ pub fn complete_ani_cli_show(state: &mut State, title: &str, episode: u32) -> bo
 
 /// Auto-pauses every `in_progress` record idle for at least `auto_pause_days`
 /// days. 0 disables it. Runs after the per-series pass, so a series touched in
-/// this same call (`updated_at == now`) can't idle-pause itself.
-fn apply_idle_auto_pause(state: &mut State, auto_pause_days: u64, now: u64) {
+/// this same call (`updated_at == now`) can't idle-pause itself. A record
+/// `in_reach` rejects may have unread activity, so it is left alone.
+fn apply_idle_auto_pause(
+    state: &mut State,
+    auto_pause_days: u64,
+    now: u64,
+    in_reach: impl Fn(&SeriesRecord) -> bool,
+) {
     if auto_pause_days == 0 {
         return;
     }
@@ -385,6 +434,7 @@ fn apply_idle_auto_pause(state: &mut State, auto_pause_days: u64, now: u64) {
     for record in &mut state.series {
         if record.status == Status::InProgress
             && now.saturating_sub(record.updated_at) >= idle_threshold_seconds
+            && in_reach(record)
         {
             record.status = Status::Paused;
             record.updated_at = now;
@@ -454,6 +504,7 @@ fn reconcile_one_series(
     home: Option<&Path>,
     tracked_real_roots: &[PathBuf],
     normalizer: &mut Normalizer,
+    reach: Reach,
 ) {
     let expanded_root = expand_tilde(Path::new(root), home);
     let series_path = expanded_root.join(name);
@@ -467,7 +518,7 @@ fn reconcile_one_series(
         return;
     }
 
-    let excluded = exclude::excluded_paths_for_root(config, root, home);
+    let excluded = exclude::excluded_paths_within(config, root, home, reach);
     let Ok(ordered) =
         series::ordered_episodes_excluding(&series_path, &config.roots.video_extensions, &excluded)
     else {
@@ -1392,7 +1443,7 @@ mod tests {
                     mal_links: Vec::new(),
                 };
 
-                apply_idle_auto_pause(&mut state, days, now);
+                apply_idle_auto_pause(&mut state, days, now, |_| true);
 
                 let pauses = status == Status::InProgress && days > 0 && idle >= days * 86_400;
                 let expected = if pauses {
@@ -1844,7 +1895,14 @@ mod tests {
     }
 
     fn run_ani(config: &Config, state: &mut State, log_dir: &Path, history: &ani_cli::History) {
-        reconcile_with_inputs(config, state, None, &[log_dir.to_path_buf()], history);
+        reconcile_with_inputs(
+            config,
+            state,
+            None,
+            &[log_dir.to_path_buf()],
+            history,
+            Reach::Everything,
+        );
     }
 
     /// An ani-cli record with a whole-value `updated_at` of `updated_at`.
@@ -2359,5 +2417,121 @@ mod tests {
             "Blue Lock",
             13
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_partial_reach_leaves_linked_series_for_the_full_run() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempdir().unwrap();
+        let (root, storage) = (dir.path().join("Anime"), dir.path().join("Storage"));
+        let log = dir.path().join("log");
+        for folder in [
+            root.join("Plain"),
+            storage.join("Linked"),
+            storage.join("S01"),
+        ] {
+            for ep in ["ep01.mkv", "ep02.mkv"] {
+                touch(&folder.join(ep));
+            }
+        }
+        fs::create_dir_all(root.join("Season")).unwrap();
+        symlink(storage.join("Linked"), root.join("Linked")).unwrap();
+        symlink(storage.join("S01"), root.join("Season/S01")).unwrap();
+        // Idle long enough to auto-pause, unless its log entry is read first.
+        let old = now_unix() - 30 * 86_400;
+        let mut config = default_config(&root);
+        config.thresholds.auto_pause_days = 7;
+
+        let row = |name: &str, status, episode: &str, updated_at| {
+            (
+                name.to_string(),
+                status,
+                format!("{name}/{episode}"),
+                updated_at,
+            )
+        };
+        let mut state = State::default();
+        for (name, first) in [
+            ("Plain", "ep01.mkv"),
+            ("Linked", "ep01.mkv"),
+            ("Season", "S01/ep01.mkv"),
+            ("Season Idle", "ep01.mkv"),
+        ] {
+            state.series.push(SeriesRecord {
+                root: root.to_string_lossy().into_owned(),
+                name: name.to_string(),
+                status: Status::InProgress,
+                current_relative_path: format!("{name}/{first}"),
+                position_seconds: 0.0,
+                episode_number: Some(1),
+                updated_at: old,
+                mal_episode_awareness: None,
+                season_number: None,
+            });
+        }
+        for (entry, file) in [
+            ("a", root.join("Plain/ep01.mkv")),
+            // Logged by its real path, as when opened from a file manager.
+            ("b", storage.join("Linked/ep01.mkv")),
+            ("c", root.join("Season/S01/ep01.mkv")),
+        ] {
+            script_entry_at(
+                &log,
+                entry,
+                &file,
+                (Some(1420.0), Some(1420.0), "eof"),
+                old + 60,
+            );
+        }
+
+        let run = |mut state: State, reach| {
+            reconcile_with_inputs(
+                &config,
+                &mut state,
+                None,
+                std::slice::from_ref(&log),
+                &ani_cli::History::default(),
+                reach,
+            );
+            state
+        };
+        // `true` for a record this run changed.
+        let rows = |state: &State| -> Vec<_> {
+            state
+                .series
+                .iter()
+                .map(|r| {
+                    (
+                        r.name.clone(),
+                        r.status,
+                        r.current_relative_path.clone(),
+                        r.updated_at != old,
+                    )
+                })
+                .collect()
+        };
+
+        assert_eq!(run(state.clone(), Reach::AniCli), state);
+
+        let partial = run(state.clone(), Reach::Unlinked);
+        assert_eq!(
+            rows(&partial),
+            [
+                row("Plain", Status::InProgress, "ep02.mkv", true),
+                row("Linked", Status::InProgress, "ep01.mkv", false),
+                row("Season", Status::InProgress, "S01/ep01.mkv", false),
+                row("Season Idle", Status::Paused, "ep01.mkv", true),
+            ]
+        );
+        let full = [
+            row("Plain", Status::InProgress, "ep02.mkv", true),
+            row("Linked", Status::InProgress, "ep02.mkv", true),
+            row("Season", Status::InProgress, "S01/ep02.mkv", true),
+            row("Season Idle", Status::Paused, "ep01.mkv", true),
+        ];
+        assert_eq!(rows(&run(state, Reach::Everything)), full);
+        assert_eq!(rows(&run(partial, Reach::Everything)), full);
     }
 }

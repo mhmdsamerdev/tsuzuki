@@ -15,6 +15,31 @@ pub struct Series {
     pub path: PathBuf,
 }
 
+/// How much of the library a lookup may touch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Only what needs no library access: ani-cli shows.
+    AniCli,
+    /// Also every series that isn't [`is_linked`], so no link is followed.
+    Unlinked,
+    /// Everything, wherever it is stored.
+    Everything,
+}
+
+/// True for a symlink, or a directory directly holding one: the series whose
+/// files may sit on another, slower drive. Never follows the link.
+pub fn is_linked(path: &Path) -> bool {
+    match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => true,
+        Ok(m) if m.is_dir() => fs::read_dir(path).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|e| e.file_type().is_ok_and(|t| t.is_symlink()))
+        }),
+        _ => false,
+    }
+}
+
 /// Lists the depth-1 directories and video files of `root` as series, naturally
 /// sorted by name. Symlinked directories and files count.
 ///
@@ -26,17 +51,30 @@ pub fn series_in_root(
     tracked_root_real_paths: &[PathBuf],
     video_extensions: &[String],
 ) -> io::Result<Vec<Series>> {
+    series_in_root_where(root, tracked_root_real_paths, video_extensions, |_| true)
+}
+
+/// [`series_in_root`] limited to the children `keep` accepts; a rejected child
+/// is not looked up at all.
+pub fn series_in_root_where(
+    root: &Path,
+    tracked_root_real_paths: &[PathBuf],
+    video_extensions: &[String],
+    keep: impl Fn(&Path) -> bool,
+) -> io::Result<Vec<Series>> {
     let mut series = Vec::new();
     let mut normalizer = Normalizer::new(None);
     for entry in fs::read_dir(root)? {
         let entry = entry?;
         let path = entry.path();
-        if is_series_dir_with(
-            &path,
-            tracked_root_real_paths,
-            video_extensions,
-            &mut normalizer,
-        ) {
+        if keep(&path)
+            && is_series_dir_with(
+                &path,
+                tracked_root_real_paths,
+                video_extensions,
+                &mut normalizer,
+            )
+        {
             let name = entry.file_name().to_string_lossy().into_owned();
             series.push(Series { path, name });
         }

@@ -275,6 +275,27 @@ pub fn excluded_paths_for_root(config: &Config, root: &str, home: Option<&Path>)
         .collect()
 }
 
+/// [`excluded_paths_for_root`] without the exclusions inside a series that
+/// `reach` leaves out, since comparing them resolves their real path.
+pub fn excluded_paths_within(
+    config: &Config,
+    root: &str,
+    home: Option<&Path>,
+    reach: series::Reach,
+) -> Vec<PathBuf> {
+    let mut excluded = excluded_paths_for_root(config, root, home);
+    if reach != series::Reach::Everything {
+        let expanded_root = expand_tilde(Path::new(root), home);
+        excluded.retain(|path| {
+            path.strip_prefix(&expanded_root)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .is_some_and(|first| !series::is_linked(&expanded_root.join(first)))
+        });
+    }
+    excluded
+}
+
 /// Anitomy `Type` values worth suggesting for exclusion, matched
 /// case-insensitively because Anitomy keeps the filename's casing.
 ///

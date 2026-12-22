@@ -386,12 +386,15 @@ pub(crate) fn textual_series(resolved: &[ResolvedRoot], logged: &Path) -> Option
 /// whole-root prefix match first, then falls back to the series folders
 /// symlinked outside the root, whose entries the prefix match never sees.
 pub(crate) fn is_under_a_tracked_root(real_source: &Path, resolved: &[ResolvedRoot]) -> bool {
-    resolved.iter().any(|r| {
-        real_source.starts_with(&r.real_root)
-            || r.outside_children()
+    // Every root's own prefix first: `outside_children` stats link targets.
+    resolved
+        .iter()
+        .any(|r| real_source.starts_with(&r.real_root))
+        || resolved.iter().any(|r| {
+            r.outside_children()
                 .iter()
                 .any(|(_, real_child)| real_source.starts_with(real_child))
-    })
+        })
 }
 
 /// Keeps one entry per canonical source path: the one whose file has the
