@@ -5,6 +5,7 @@
 //! with `state.toml`, so a deleted series never appears. ani-cli series have
 //! no folder and come from their records alone.
 
+use std::cmp::Ordering;
 use std::path::Path;
 
 use crate::ani_cli;
@@ -175,22 +176,28 @@ fn status_rank(status: Option<Status>) -> u8 {
     }
 }
 
+/// Natural, case-insensitive name order; names differing only in case still
+/// get a fixed order.
+fn by_name(a: &str, b: &str) -> Ordering {
+    natord::compare_ignore_case(a, b).then_with(|| a.cmp(b))
+}
+
 /// `list` order: by status rank, then series name, then root.
 pub fn sorted_for_list(mut overviews: Vec<SeriesOverview>) -> Vec<SeriesOverview> {
     overviews.sort_by(|a, b| {
         status_rank(a.status)
             .cmp(&status_rank(b.status))
-            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| by_name(&a.name, &b.name))
             .then_with(|| a.root.cmp(&b.root))
     });
     overviews
 }
 
-/// The in-progress series of [`all_series`], in its order, found from the
-/// records alone: each is checked on disk with [`series::is_series_dir_with`]
-/// instead of listing every series folder, so a library on a sleeping drive
-/// is only touched for the series being resumed. Series outside `reach` are
-/// left out without being looked up.
+/// The in-progress series of [`all_series`], by name within each root, found
+/// from the records alone: each is checked on disk with
+/// [`series::is_series_dir_with`] instead of listing every series folder, so a
+/// library on a sleeping drive is only touched for the series being resumed.
+/// Series outside `reach` are left out without being looked up.
 pub fn in_progress_series(
     config: &Config,
     state: &State,
@@ -212,7 +219,7 @@ pub fn in_progress_series(
             .iter()
             .filter(|r| r.root == *root && r.status == Status::InProgress)
             .collect();
-        records.sort_by(|a, b| natord::compare(&a.name, &b.name));
+        records.sort_by(|a, b| by_name(&a.name, &b.name));
         for record in records {
             let path = expanded_root.join(&record.name);
             if (reach == Reach::Everything || !series::is_linked(&path))
@@ -235,11 +242,13 @@ pub fn in_progress_series(
     }
 
     if config.ani_cli.enabled {
-        for record in state
+        let mut records: Vec<&SeriesRecord> = state
             .series
             .iter()
             .filter(|r| r.root == ani_cli::ROOT && r.status == Status::InProgress)
-        {
+            .collect();
+        records.sort_by(|a, b| by_name(&a.name, &b.name));
+        for record in records {
             overviews.push(overview_for(
                 ani_cli::ROOT,
                 &record.name,
@@ -999,5 +1008,48 @@ mod tests {
                 assert_eq!(names, want, "{reach:?}");
             }
         }
+    }
+
+    #[test]
+    fn series_names_order_is_natural_and_ignores_case() {
+        use crate::testutil::tempdir;
+        use std::fs;
+
+        // `list` once sorted byte-wise and `status` case-sensitively.
+        let names = ["Zeta", "Show 10", "apple", "Show 2"];
+        let want = ["apple", "Show 2", "Show 10", "Zeta"];
+
+        let dir = tempdir().unwrap();
+        let mut config = Config::default();
+        config
+            .roots
+            .paths
+            .push(dir.path().to_string_lossy().into_owned());
+        config.ani_cli.enabled = true;
+        let mut state = State::default();
+        for name in names {
+            fs::create_dir(dir.path().join(name)).unwrap();
+            for root in [config.roots.paths[0].as_str(), ani_cli::ROOT] {
+                state.series.push(SeriesRecord {
+                    root: root.to_string(),
+                    name: name.to_string(),
+                    status: Status::InProgress,
+                    current_relative_path: String::new(),
+                    position_seconds: 100.0,
+                    episode_number: Some(1),
+                    updated_at: 1,
+                    mal_episode_awareness: None,
+                    season_number: None,
+                });
+            }
+        }
+
+        let listed = sorted_for_list(names.map(|n| overview(n, None)).to_vec());
+        let listed: Vec<_> = listed.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(listed, want);
+
+        let resumable = in_progress_series(&config, &state, None, Reach::Everything);
+        let resumable: Vec<_> = resumable.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(resumable, [want, want].concat());
     }
 }
