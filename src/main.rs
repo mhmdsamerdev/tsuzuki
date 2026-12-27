@@ -1634,7 +1634,10 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         Err(code) => return code,
     };
 
-    let targets = sync::eligible_targets(&state, config, home);
+    let targets = {
+        let _notice = live::Notice::after(live::GRACE);
+        sync::eligible_targets(&state, config, home)
+    };
 
     if targets.is_empty() {
         println!("Nothing eligible to sync.");
@@ -1661,18 +1664,22 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         &access_token,
         &mut state,
         &targets,
+        &|root, name| {
+            let _notice = live::Notice::after(live::GRACE);
+            sync::is_on_disk(config, root, name, home)
+        },
         sync::API_CALL_DELAY,
         config.mal.fuzzy_match_threshold,
         &config.roots.video_extensions,
     );
 
-    // The totals just saved can finish an ani-cli show.
-    {
-        let _notice = live::Notice::after(live::GRACE);
-        reconcile::reconcile(config, &mut state, home, Reach::Everything);
-    }
+    // The totals just saved can finish an ani-cli show; no folder is read.
+    reconcile::reconcile(config, &mut state, home, Reach::AniCli);
 
-    let local_advances = sync::apply_synced_progress(config, &mut state, &outcomes, home);
+    let local_advances = {
+        let _notice = live::Notice::after(live::GRACE);
+        sync::apply_synced_progress(config, &mut state, &outcomes, home)
+    };
 
     if state != before
         && let Err(e) = state::write(state_path, &state)
@@ -1728,7 +1735,7 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
             sync::OutcomeKind::NoExactMatch { .. } | sync::OutcomeKind::EmptyList => {
                 needs_linking += 1;
             }
-            sync::OutcomeKind::NotSingleEpisode => {}
+            sync::OutcomeKind::NotSingleEpisode | sync::OutcomeKind::Missing => {}
             sync::OutcomeKind::Failed(_) | sync::OutcomeKind::Unreachable(_) => failed += 1,
         }
     }
@@ -1862,6 +1869,7 @@ fn sync_outcome_lines(
                 "⚠ {name} — not a single-episode MyAnimeList entry, not synced"
             )]
         }
+        sync::OutcomeKind::Missing => Vec::new(),
         sync::OutcomeKind::Failed(msg) => vec![format!("✗ {name} — sync failed: {msg}")],
         sync::OutcomeKind::Unreachable(reason) => {
             vec![format!("✗ {name} — can't reach MyAnimeList: {reason}")]

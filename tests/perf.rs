@@ -346,33 +346,48 @@ fn perf_cold_large_library_every_command_stays_under_budget() {
     assert_within_budget("cold", home_dir.path(), COLD_BUDGET, cold_median_time);
 }
 
-/// Every path a `tsuzuki <args>` run looked up, from `strace`.
+/// A `tsuzuki <args>` run under `strace`, with every path it looked up and the
+/// trace line of that lookup. Programs in `home/bin` come first on `PATH`.
 #[cfg(target_os = "linux")]
-fn touched_paths(home: &Path, args: &[&str]) -> Vec<std::path::PathBuf> {
+fn traced(home: &Path, args: &[&str]) -> (Output, Vec<(std::path::PathBuf, String)>) {
     let trace = home.join("strace.out");
-    let status = Command::new("strace")
+    let mut path = home.join("bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let output = Command::new("strace")
         .args(["-f", "-e", "trace=%file", "-o"])
         .arg(&trace)
         .arg("--")
         .arg(env!("CARGO_BIN_EXE_tsuzuki"))
         .args(args)
         .env("HOME", home)
+        .env("PATH", path)
         .env_remove("XDG_CONFIG_HOME")
         .env_remove("XDG_DATA_HOME")
         .output()
         .expect("failed to spawn strace; run inside nix-shell");
     assert!(
-        status.status.code().is_some(),
+        output.status.code().is_some(),
         "strace failed: {}",
-        String::from_utf8_lossy(&status.stderr)
+        String::from_utf8_lossy(&output.stderr)
     );
     let text = fs::read_to_string(&trace).unwrap();
-    text.lines()
+    let lookups = text
+        .lines()
         .filter_map(|line| {
             let rest = &line[line.find('"')? + 1..];
-            Some(std::path::PathBuf::from(&rest[..rest.find('"')?]))
+            let path = std::path::PathBuf::from(&rest[..rest.find('"')?]);
+            Some((path, line.to_string()))
         })
-        .collect()
+        .collect();
+    (output, lookups)
+}
+
+/// Every path a `tsuzuki <args>` run looked up.
+#[cfg(target_os = "linux")]
+fn touched_paths(home: &Path, args: &[&str]) -> Vec<std::path::PathBuf> {
+    let (_, lookups) = traced(home, args);
+    lookups.into_iter().map(|(path, _)| path).collect()
 }
 
 #[test]
@@ -423,4 +438,73 @@ fn perf_access_commands_touch_only_what_they_need() {
         failures.len(),
         failures.iter().take(5).collect::<Vec<_>>()
     );
+}
+
+/// A `sync` that finds MAL already up to date must not follow a symlinked
+/// series: the drive it points to may be asleep.
+#[test]
+#[ignore = "needs strace; run in release: cargo test --release --test perf perf_access -- --ignored --nocapture"]
+#[cfg(target_os = "linux")]
+fn perf_access_sync_with_nothing_to_change_never_follows_a_symlinked_series() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let home_dir = testutil::tempdir().unwrap();
+    let home = home_dir.path();
+    let (anime, storage) = (home.join("Anime"), home.join("Storage"));
+    series(&storage.join("Linked Show"));
+    fs::create_dir_all(&anime).unwrap();
+    let link = anime.join("Linked Show");
+    symlink(storage.join("Linked Show"), &link).unwrap();
+    run_expecting(home, &["add", anime.to_str().unwrap()], 0);
+    quit_entry(home, "linked", &link.join("ep03.mkv"), 300.0);
+    assert_eq!(
+        stdout_of(&run_expecting(home, &["status"], 0)),
+        "Linked Show — ep. 3 (05:00)\n"
+    );
+
+    let data = home.join(".local/share/tsuzuki");
+    let saved = fs::read_to_string(data.join("state.toml")).unwrap();
+    let mut state = saved.replace("mal_links = []\n", "");
+    assert_ne!(state, saved, "state.toml must hold an empty mal_links");
+    state.push_str(&format!(
+        "\n[[mal_links]]\nroot = \"{}\"\nname = \"Linked Show\"\nmal_id = 42\ntotal_episodes = 24\n",
+        anime.display()
+    ));
+    fs::write(data.join("state.toml"), state).unwrap();
+    fs::write(
+        data.join("mal_token.toml"),
+        "access_token = \"a\"\nrefresh_token = \"r\"\nexpires_at = 99999999999\n",
+    )
+    .unwrap();
+    // Stands in for MAL: 2 watched, the same as a cursor on episode 3.
+    let curl = home.join("bin/curl");
+    fs::create_dir_all(home.join("bin")).unwrap();
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
+while read -r _; do :; done
+printf '%s\nhttps://mal.invalid\n200' '{"id":42,"title":"T","num_episodes":24,"my_list_status":{"status":"watching","num_episodes_watched":2}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (output, lookups) = traced(home, &["sync"]);
+
+    assert_eq!(
+        stdout_of(&output),
+        "Sync complete: already up to date\n",
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let followed: Vec<_> = lookups
+        .iter()
+        .filter(|(path, line)| {
+            path.starts_with(&storage)
+                || (path.starts_with(&link) && *path != link)
+                || (*path == link && !line.contains("NOFOLLOW") && !line.contains("readlink"))
+        })
+        .collect();
+    assert!(followed.is_empty(), "followed the link: {followed:#?}");
 }
