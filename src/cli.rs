@@ -128,6 +128,9 @@ pub enum Command {
 
 #[derive(Debug, Subcommand)]
 pub enum SyncCommand {
+    /// Show what `sync` would change, without changing anything
+    Status,
+
     /// One-time MAL OAuth authorization
     Login,
 

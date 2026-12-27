@@ -394,6 +394,11 @@ pub trait MalHttpClient {
         bearer_token: &str,
         params: &[(&str, &str)],
     ) -> Result<HttpResponse, HttpError>;
+
+    /// Whether `patch_form` makes a request, and so needs spacing from others.
+    fn sends_updates(&self) -> bool {
+        true
+    }
 }
 
 /// The real client: one `curl` process per request through `crate::http`.
@@ -437,6 +442,42 @@ impl MalHttpClient for CurlClient {
             headers: &[("Authorization", &auth)],
             form: params,
         })
+    }
+}
+
+/// Reads through `0` but reports every `PATCH` as accepted without sending it,
+/// so `sync status` can run the real sync.
+pub struct ReadOnlyClient<'a>(pub &'a dyn MalHttpClient);
+
+impl MalHttpClient for ReadOnlyClient<'_> {
+    fn post_form(&self, url: &str, params: &[(&str, &str)]) -> Result<HttpResponse, HttpError> {
+        self.0.post_form(url, params)
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        bearer_token: &str,
+        query: &[(&str, &str)],
+    ) -> Result<HttpResponse, HttpError> {
+        self.0.get(url, bearer_token, query)
+    }
+
+    fn patch_form(
+        &self,
+        url: &str,
+        _bearer_token: &str,
+        _params: &[(&str, &str)],
+    ) -> Result<HttpResponse, HttpError> {
+        Ok(HttpResponse {
+            status: 200,
+            body: String::new(),
+            final_url: url.to_string(),
+        })
+    }
+
+    fn sends_updates(&self) -> bool {
+        false
     }
 }
 

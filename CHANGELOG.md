@@ -9,19 +9,11 @@ All notable changes to Tsuzuki are documented here.
 - A video file directly under a root (or a symlink to one) is now a one-episode series, tracked and resumable like any other. It syncs to MyAnimeList only when the matched entry has exactly one episode.
 - Commands wake a sleeping drive less often.
 - `tsuzuki`, `start`, `status` and `list` show what is ready at once and add the rest when a sleeping drive answers.
-<<<<<<< HEAD
 - Series are listed in the same order everywhere: natural and case-insensitive.
-=======
 - `sync` marks a series completed when MyAnimeList shows you've watched its whole run.
-<<<<<<< HEAD
->>>>>>> f6db557 (fix(sync): complete a series when MAL confirms the whole run)
-=======
 - `sync` output now says whether MAL or your resume point changed, and shows MAL status changes.
-<<<<<<< HEAD
->>>>>>> afd90af (fix(sync): say which side each sync line changed)
-=======
 - `sync` is faster and makes fewer MyAnimeList requests.
->>>>>>> 080ca33 (fix(sync): stop repeating MAL requests and waits)
+- `sync status` shows what `sync` would change, without changing anything.
 
 ## [v0.3.1]
 

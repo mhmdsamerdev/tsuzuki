@@ -71,8 +71,11 @@ forward, never back. It needs `curl` installed.
 
 ```
 tsuzuki sync login
+tsuzuki sync status
 tsuzuki sync
 ```
+
+`sync status` shows what `sync` would change, without changing anything.
 
 Everything else works with no account and no internet connection.
 
