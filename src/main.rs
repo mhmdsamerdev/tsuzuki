@@ -1688,17 +1688,26 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
     let mut synced = 0;
     let mut detail_lines = Vec::new();
     for outcome in &outcomes {
+        let record = state.find(&outcome.root, &outcome.name);
         let local_advance = local_advances
             .iter()
             .find(|(root, name, _)| root == &outcome.root && name == &outcome.name)
-            .map(|(_, _, watched)| *watched);
+            .and_then(|(_, _, watched)| {
+                let record = record?;
+                let label = anitomy::episode_label(record.season_number, record.episode_number?);
+                Some((*watched, label))
+            });
         // The advance skips completed records, so one that advanced and is now
         // completed was completed by it.
         let completed = local_advance.is_some()
-            && state
-                .find(&outcome.root, &outcome.name)
-                .is_some_and(|record| record.status == Status::Completed);
-        detail_lines.extend(sync_outcome_lines(outcome, local_advance, completed));
+            && record.is_some_and(|record| record.status == Status::Completed);
+        detail_lines.extend(sync_outcome_lines(
+            outcome,
+            local_advance
+                .as_ref()
+                .map(|(watched, label)| (*watched, label.as_str())),
+            completed,
+        ));
         match &outcome.kind {
             sync::OutcomeKind::Merged {
                 action: sync::MergeAction::Push(_) | sync::MergeAction::Pull(_),
@@ -1762,7 +1771,7 @@ fn sync_summary_line(synced: u32, needs_linking: u32, failed: u32) -> String {
         parts.push(format!("{failed} failed"));
     }
     if parts.is_empty() {
-        "no changes".to_string()
+        "already up to date".to_string()
     } else {
         parts.join(", ")
     }
@@ -1774,32 +1783,65 @@ fn sync_skipped_line(targets: usize, reported: usize) -> Option<String> {
     (skipped > 0).then(|| format!("  {skipped} more skipped — try again when online"))
 }
 
-/// Output lines for one series. A no-op produces none. `✓` is a real
-/// push/pull, `⚠` needs user action, `✗` is a failure.
+/// Output lines for one series. A no-op produces none. `✓` says which side
+/// changed, `⚠` needs user action, `✗` is a failure. `local_advance` is the
+/// watched count and the label of the episode the resume point moved to.
 fn sync_outcome_lines(
     outcome: &sync::SeriesOutcome,
-    local_advance: Option<u32>,
+    local_advance: Option<(u32, &str)>,
     completed: bool,
 ) -> Vec<String> {
     let name = &outcome.name;
     if completed {
         return vec![format!("✓ {name} — completed (from MAL)")];
     }
+    let from_mal = |watched: u32, rest: String, status: &Option<sync::MalListStatus>| {
+        let set = status
+            .map(|s| format!("; MAL status set to {}", s.display_name()))
+            .unwrap_or_default();
+        vec![format!(
+            "✓ {name} — MAL is at episode {watched}, {rest}{set}"
+        )]
+    };
+    let resume_moved = |label: &str| format!("resume moved to {label}");
     match &outcome.kind {
         sync::OutcomeKind::Merged {
-            action: sync::MergeAction::Push(n) | sync::MergeAction::Pull(n),
+            action: sync::MergeAction::Push(n),
+            status,
             ..
-        } => vec![format!("✓ {name} — episode {n} synced")],
+        } => {
+            let now = status
+                .map(|s| format!(", now {}", s.display_name()))
+                .unwrap_or_default();
+            vec![format!("✓ {name} — MAL updated to episode {n}{now}")]
+        }
+        sync::OutcomeKind::Merged {
+            action: sync::MergeAction::Pull(n),
+            status,
+            ..
+        } => {
+            let rest = local_advance.map_or_else(
+                || "nothing newer to resume".to_string(),
+                |(_, label)| resume_moved(label),
+            );
+            from_mal(*n, rest, status)
+        }
         sync::OutcomeKind::Merged {
             action: sync::MergeAction::NoOp,
             ..
         } => local_advance
-            .map(|n| vec![format!("✓ {name} — episode {n} synced")])
+            .map(|(watched, label)| from_mal(watched, resume_moved(label), &None))
             .unwrap_or_default(),
         sync::OutcomeKind::Merged {
             action: sync::MergeAction::RemoteStatus(status),
             ..
-        } => vec![format!("✓ {name} — moved to {}", status.display_name())],
+        } => match local_advance {
+            Some((watched, label)) => from_mal(watched, resume_moved(label), &Some(*status)),
+            None => vec![format!(
+                "✓ {name} — MAL status set to {}",
+                status.display_name()
+            )],
+        },
         sync::OutcomeKind::NoExactMatch {
             suggestion: Some(c),
         } => vec![
@@ -2255,40 +2297,110 @@ mod tests {
 
     #[test]
     fn sync_output_is_silent_when_unchanged_and_one_short_line_per_change() {
-        use sync::{MalListStatus, MergeAction, OutcomeKind};
+        use sync::{MalListStatus::*, MergeAction::*, OutcomeKind};
         let outcome = |name: &str, kind| sync::SeriesOutcome {
             root: "~/Anime".to_string(),
             name: name.to_string(),
             kind,
         };
-        let merged = |action| OutcomeKind::Merged {
+        let merged = |action, status| OutcomeKind::Merged {
             mal_id: 36_207,
             action,
+            status,
         };
 
-        let unchanged = outcome("Hinamatsuri", merged(MergeAction::NoOp));
-        assert_eq!(
-            sync_outcome_lines(&unchanged, None, false),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            sync_outcome_lines(&unchanged, Some(9), false),
-            vec!["✓ Hinamatsuri — episode 9 synced"]
-        );
-
-        assert_eq!(
-            sync_outcome_lines(&unchanged, Some(12), true),
-            vec!["✓ Hinamatsuri — completed (from MAL)"]
-        );
-
-        let status_only = outcome(
-            "Hinamatsuri",
-            merged(MergeAction::RemoteStatus(MalListStatus::Watching)),
-        );
-        assert_eq!(
-            sync_outcome_lines(&status_only, None, false),
-            vec!["✓ Hinamatsuri — moved to Watching"]
-        );
+        // (action, status set on MAL, (watched, resume label), completed, line)
+        let cases = [
+            (NoOp, None, None, false, ""),
+            (Push(5), None, None, false, "MAL updated to episode 5"),
+            (
+                Push(5),
+                Some(Watching),
+                None,
+                false,
+                "MAL updated to episode 5, now Watching",
+            ),
+            (
+                Push(28),
+                Some(Completed),
+                None,
+                false,
+                "MAL updated to episode 28, now Completed",
+            ),
+            // Push and pull once printed the same line.
+            (
+                Pull(12),
+                None,
+                Some((12, "ep. 13")),
+                false,
+                "MAL is at episode 12, resume moved to ep. 13",
+            ),
+            (
+                Pull(12),
+                None,
+                Some((12, "S02E01")),
+                false,
+                "MAL is at episode 12, resume moved to S02E01",
+            ),
+            (
+                Pull(12),
+                None,
+                None,
+                false,
+                "MAL is at episode 12, nothing newer to resume",
+            ),
+            (
+                Pull(12),
+                Some(Completed),
+                None,
+                false,
+                "MAL is at episode 12, nothing newer to resume; MAL status set to Completed",
+            ),
+            (
+                NoOp,
+                None,
+                Some((9, "ep. 10")),
+                false,
+                "MAL is at episode 9, resume moved to ep. 10",
+            ),
+            (
+                NoOp,
+                None,
+                Some((12, "ep. 12")),
+                true,
+                "completed (from MAL)",
+            ),
+            (
+                RemoteStatus(Watching),
+                Some(Watching),
+                None,
+                false,
+                "MAL status set to Watching",
+            ),
+            (
+                RemoteStatus(Watching),
+                Some(Watching),
+                Some((9, "ep. 10")),
+                false,
+                "MAL is at episode 9, resume moved to ep. 10; MAL status set to Watching",
+            ),
+        ];
+        for (action, status, advance, completed, line) in cases {
+            let expected: Vec<String> = Some(line)
+                .filter(|line| !line.is_empty())
+                .map(|line| format!("✓ Hinamatsuri — {line}"))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                sync_outcome_lines(
+                    &outcome("Hinamatsuri", merged(action, status)),
+                    advance,
+                    completed
+                ),
+                expected,
+                "{action:?} {status:?} {advance:?}"
+            );
+        }
 
         let offline = outcome(
             "Gurren Lagann",
@@ -2305,7 +2417,7 @@ mod tests {
             Some("  3 more skipped — try again when online".to_string())
         );
         assert_eq!(sync_skipped_line(2, 2), None);
-        assert_eq!(sync_summary_line(0, 0, 0), "no changes");
+        assert_eq!(sync_summary_line(0, 0, 0), "already up to date");
         assert_eq!(sync_summary_line(1, 0, 1), "1 synced, 1 failed");
     }
 

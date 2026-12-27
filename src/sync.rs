@@ -690,7 +690,7 @@ fn merge_and_maybe_update(
     remote: &AnimeStatus,
     local_finished: bool,
     sync_date: &str,
-) -> Result<MergeAction, SyncApiError> {
+) -> Result<(MergeAction, Option<MalListStatus>), SyncApiError> {
     let merge_action = decide_merge(local, remote.num_episodes_watched);
     let agreed = local.max(remote.num_episodes_watched);
     let status_update = desired_status(remote.status, agreed, remote.num_episodes, local_finished);
@@ -711,9 +711,9 @@ fn merge_and_maybe_update(
     if merge_action == MergeAction::NoOp
         && let Some(status) = status_update
     {
-        return Ok(MergeAction::RemoteStatus(status));
+        return Ok((MergeAction::RemoteStatus(status), status_update));
     }
-    Ok(merge_action)
+    Ok((merge_action, status_update))
 }
 
 /// Records the agreed episode count in `mal_episode_awareness` for
@@ -799,7 +799,12 @@ fn upsert_link(state: &mut State, root: &str, name: &str, mal_id: u32) {
 #[derive(Debug, Clone, PartialEq)]
 pub enum OutcomeKind {
     /// Linked (just now, or already) and merged.
-    Merged { mal_id: u32, action: MergeAction },
+    Merged {
+        mal_id: u32,
+        action: MergeAction,
+        /// The list status this run set on MAL.
+        status: Option<MalListStatus>,
+    },
     /// Not yet linked, and no exact title match was found. `suggestion` is set
     /// only when the best candidate cleared `fuzzy_match_threshold`.
     NoExactMatch { suggestion: Option<Candidate> },
@@ -1041,12 +1046,16 @@ fn run_sync_on_date(
                                 local_finished,
                                 sync_date,
                             ) {
-                                Ok(action) => {
+                                Ok((action, status)) => {
                                     apply_merge_result(state, root, name, action);
                                     outcomes.push(SeriesOutcome {
                                         root: root.clone(),
                                         name: name.clone(),
-                                        kind: OutcomeKind::Merged { mal_id: id, action },
+                                        kind: OutcomeKind::Merged {
+                                            mal_id: id,
+                                            action,
+                                            status,
+                                        },
                                     });
                                 }
                                 Err(e) => {
@@ -1111,12 +1120,16 @@ fn run_sync_on_date(
                 name: name.clone(),
                 kind: OutcomeKind::NotSingleEpisode,
             }),
-            Ok(Some(action)) => {
+            Ok(Some((action, status))) => {
                 apply_merge_result(state, root, name, action);
                 outcomes.push(SeriesOutcome {
                     root: root.clone(),
                     name: name.clone(),
-                    kind: OutcomeKind::Merged { mal_id, action },
+                    kind: OutcomeKind::Merged {
+                        mal_id,
+                        action,
+                        status,
+                    },
                 });
             }
             Err(e) => {
@@ -1370,7 +1383,19 @@ mod tests {
     }
 
     fn merged(mal_id: u32, action: MergeAction) -> OutcomeKind {
-        OutcomeKind::Merged { mal_id, action }
+        OutcomeKind::Merged {
+            mal_id,
+            action,
+            status: None,
+        }
+    }
+
+    fn moved(mal_id: u32, action: MergeAction, status: MalListStatus) -> OutcomeKind {
+        OutcomeKind::Merged {
+            mal_id,
+            action,
+            status: Some(status),
+        }
     }
 
     fn patch(mal_id: u32, body: &str) -> (String, String) {
@@ -1677,7 +1702,15 @@ mod tests {
 
             let outcomes = run_one_linked(&client, &mut state);
 
-            assert_eq!(outcomes[0].kind, merged(42, action), "{label}");
+            let set = |status: &str| body.is_some_and(|b| b.contains(&format!("status={status}")));
+            let expected = if set("watching") {
+                moved(42, action, MalListStatus::Watching)
+            } else if set("completed") {
+                moved(42, action, MalListStatus::Completed)
+            } else {
+                merged(42, action)
+            };
+            assert_eq!(outcomes[0].kind, expected, "{label}");
             let expected_patches: Vec<_> = body.map(|b| patch(42, b)).into_iter().collect();
             assert_eq!(*client.patch_calls.borrow(), expected_patches, "{label}");
             assert_eq!(state.series[0].mal_episode_awareness, awareness, "{label}");
@@ -2678,7 +2711,7 @@ mod tests {
         let cases = [
             (
                 Mal::Listed(1),
-                merged(7, MergeAction::Push(1)),
+                moved(7, MergeAction::Push(1), MalListStatus::Completed),
                 pushed(),
                 vec![link("Movie.mkv", 7, Some(1))],
             ),
@@ -2686,7 +2719,7 @@ mod tests {
             (Mal::Listed(0), skipped.clone(), vec![], vec![]),
             (
                 Mal::Linked(1),
-                merged(7, MergeAction::Push(1)),
+                moved(7, MergeAction::Push(1), MalListStatus::Completed),
                 pushed(),
                 vec![link("Movie.mkv", 7, Some(1))],
             ),
