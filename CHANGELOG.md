@@ -9,7 +9,11 @@ All notable changes to Tsuzuki are documented here.
 - A video file directly under a root (or a symlink to one) is now a one-episode series, tracked and resumable like any other. It syncs to MyAnimeList only when the matched entry has exactly one episode.
 - Commands wake a sleeping drive less often.
 - `tsuzuki`, `start`, `status` and `list` show what is ready at once and add the rest when a sleeping drive answers.
+<<<<<<< HEAD
 - Series are listed in the same order everywhere: natural and case-insensitive.
+=======
+- `sync` marks a series completed when MyAnimeList shows you've watched its whole run.
+>>>>>>> f6db557 (fix(sync): complete a series when MAL confirms the whole run)
 
 ## [v0.3.1]
 

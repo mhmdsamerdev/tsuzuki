@@ -1692,7 +1692,13 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
             .iter()
             .find(|(root, name, _)| root == &outcome.root && name == &outcome.name)
             .map(|(_, _, watched)| *watched);
-        detail_lines.extend(sync_outcome_lines(outcome, local_advance));
+        // The advance skips completed records, so one that advanced and is now
+        // completed was completed by it.
+        let completed = local_advance.is_some()
+            && state
+                .find(&outcome.root, &outcome.name)
+                .is_some_and(|record| record.status == Status::Completed);
+        detail_lines.extend(sync_outcome_lines(outcome, local_advance, completed));
         match &outcome.kind {
             sync::OutcomeKind::Merged {
                 action: sync::MergeAction::Push(_) | sync::MergeAction::Pull(_),
@@ -1770,8 +1776,15 @@ fn sync_skipped_line(targets: usize, reported: usize) -> Option<String> {
 
 /// Output lines for one series. A no-op produces none. `✓` is a real
 /// push/pull, `⚠` needs user action, `✗` is a failure.
-fn sync_outcome_lines(outcome: &sync::SeriesOutcome, local_advance: Option<u32>) -> Vec<String> {
+fn sync_outcome_lines(
+    outcome: &sync::SeriesOutcome,
+    local_advance: Option<u32>,
+    completed: bool,
+) -> Vec<String> {
     let name = &outcome.name;
+    if completed {
+        return vec![format!("✓ {name} — completed (from MAL)")];
+    }
     match &outcome.kind {
         sync::OutcomeKind::Merged {
             action: sync::MergeAction::Push(n) | sync::MergeAction::Pull(n),
@@ -2254,10 +2267,18 @@ mod tests {
         };
 
         let unchanged = outcome("Hinamatsuri", merged(MergeAction::NoOp));
-        assert_eq!(sync_outcome_lines(&unchanged, None), Vec::<String>::new());
         assert_eq!(
-            sync_outcome_lines(&unchanged, Some(9)),
+            sync_outcome_lines(&unchanged, None, false),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            sync_outcome_lines(&unchanged, Some(9), false),
             vec!["✓ Hinamatsuri — episode 9 synced"]
+        );
+
+        assert_eq!(
+            sync_outcome_lines(&unchanged, Some(12), true),
+            vec!["✓ Hinamatsuri — completed (from MAL)"]
         );
 
         let status_only = outcome(
@@ -2265,7 +2286,7 @@ mod tests {
             merged(MergeAction::RemoteStatus(MalListStatus::Watching)),
         );
         assert_eq!(
-            sync_outcome_lines(&status_only, None),
+            sync_outcome_lines(&status_only, None, false),
             vec!["✓ Hinamatsuri — moved to Watching"]
         );
 
@@ -2274,7 +2295,7 @@ mod tests {
             OutcomeKind::Unreachable("no internet connection (DNS lookup failed)".to_string()),
         );
         assert_eq!(
-            sync_outcome_lines(&offline, None),
+            sync_outcome_lines(&offline, None, false),
             vec![
                 "✗ Gurren Lagann — can't reach MyAnimeList: no internet connection (DNS lookup failed)"
             ]
