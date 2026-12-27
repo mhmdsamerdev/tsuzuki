@@ -13,7 +13,11 @@ All notable changes to Tsuzuki are documented here.
 - Series are listed in the same order everywhere: natural and case-insensitive.
 =======
 - `sync` marks a series completed when MyAnimeList shows you've watched its whole run.
+<<<<<<< HEAD
 >>>>>>> f6db557 (fix(sync): complete a series when MAL confirms the whole run)
+=======
+- `sync` output now says whether MAL or your resume point changed, and shows MAL status changes.
+>>>>>>> afd90af (fix(sync): say which side each sync line changed)
 
 ## [v0.3.1]
 
