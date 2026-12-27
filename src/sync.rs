@@ -5,7 +5,7 @@
 //! [`local_effective_episode`], never the raw `episode_number`.
 
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chrono::Local;
@@ -580,6 +580,14 @@ fn advance_local_cursor(
     if root == ani_cli::ROOT {
         return advance_ani_cli_cursor(&mut state.series[record_index], watched_episodes);
     }
+    // The current file is already numbered above the watched count, so nothing
+    // can move and the folder, maybe on a sleeping drive, isn't read.
+    if state.series[record_index]
+        .episode_number
+        .is_some_and(|cursor| cursor > watched_episodes)
+    {
+        return false;
+    }
 
     let expanded_root = expand_tilde(Path::new(root), home);
     let series_path = expanded_root.join(name);
@@ -678,6 +686,13 @@ pub fn apply_synced_progress(
         }
     }
     advanced
+}
+
+/// Whether [`merge_and_maybe_update`] would change anything on either side.
+fn has_changes(local: u32, remote: &AnimeStatus, local_finished: bool) -> bool {
+    let agreed = local.max(remote.num_episodes_watched);
+    decide_merge(local, remote.num_episodes_watched) != MergeAction::NoOp
+        || desired_status(remote.status, agreed, remote.num_episodes, local_finished).is_some()
 }
 
 /// Decides the merge and sends one PATCH covering any episode push and status
@@ -813,6 +828,9 @@ pub enum OutcomeKind {
     /// A loose video whose MAL entry doesn't have exactly one episode, so the
     /// file can't be told to be the whole entry. Nothing was pushed.
     NotSingleEpisode,
+    /// Something was to be synced, but the series is gone from disk. Nothing
+    /// was written.
+    Missing,
     /// Any failure for this series; the rest of the run continues.
     Failed(String),
     /// MAL could not be reached (the reason is URL-free). The run stops here,
@@ -875,11 +893,36 @@ fn loose_video_title<'a>(
     Path::new(name).file_stem().and_then(|s| s.to_str())
 }
 
+/// Whether `name` is a series under `root` right now. Follows a symlinked
+/// series, which can wake the drive it points to. An ani-cli show has no files.
+pub fn is_on_disk(config: &Config, root: &str, name: &str, home: Option<&Path>) -> bool {
+    root == ani_cli::ROOT
+        || is_series_under(config, &tracked_real_paths(config, home), root, name, home)
+}
+
+/// [`is_on_disk`] for a folder series, with the roots' real paths resolved.
+fn is_series_under(
+    config: &Config,
+    real_roots: &[PathBuf],
+    root: &str,
+    name: &str,
+    home: Option<&Path>,
+) -> bool {
+    is_series_dir(
+        &expand_tilde(Path::new(root), home).join(name),
+        real_roots,
+        &config.roots.video_extensions,
+    )
+}
+
 /// Records eligible for a MAL merge: not paused or dropped, not sync-excluded,
 /// and either a folder series (root still tracked, directory or video file present) or an
 /// ani-cli show while that source is on. Completed records are included so
 /// they reach MAL.
 /// A loose video is included only once finished.
+///
+/// A symlinked series with a MAL link is included unchecked, so its drive can
+/// stay asleep; [`run_sync`] checks it before it writes anything.
 pub fn eligible_targets(
     state: &State,
     config: &Config,
@@ -900,11 +943,17 @@ pub fn eligible_targets(
                     config.ani_cli.enabled
                 } else {
                     config.roots.paths.contains(&record.root)
-                        && is_series_dir(
-                            &expand_tilde(Path::new(&record.root), home).join(&record.name),
-                            &real_roots,
-                            &config.roots.video_extensions,
-                        )
+                        && (state.find_mal_link(&record.root, &record.name).is_some()
+                            && expand_tilde(Path::new(&record.root), home)
+                                .join(&record.name)
+                                .is_symlink()
+                            || is_series_under(
+                                config,
+                                &real_roots,
+                                &record.root,
+                                &record.name,
+                                home,
+                            ))
                 }
         })
         .map(|record| (record.root.clone(), record.name.clone()))
@@ -918,11 +967,16 @@ pub fn eligible_targets(
 /// The bulk list is fetched at most once per run, and only if some target is
 /// unlinked. If that fetch fails, every unlinked series fails with its error;
 /// linked series are unaffected.
+///
+/// `on_disk` is asked about an already linked series only once MAL's answer
+/// shows there is something to sync.
+#[allow(clippy::too_many_arguments)]
 pub fn run_sync(
     client: &dyn MalHttpClient,
     bearer_token: &str,
     state: &mut State,
     targets: &[(String, String)],
+    on_disk: &dyn Fn(&str, &str) -> bool,
     delay: Duration,
     fuzzy_match_threshold: f64,
     video_extensions: &[String],
@@ -933,6 +987,7 @@ pub fn run_sync(
         bearer_token,
         state,
         targets,
+        on_disk,
         delay,
         fuzzy_match_threshold,
         video_extensions,
@@ -960,6 +1015,7 @@ fn run_sync_on_date(
     bearer_token: &str,
     state: &mut State,
     targets: &[(String, String)],
+    on_disk: &dyn Fn(&str, &str) -> bool,
     delay: Duration,
     fuzzy_match_threshold: f64,
     video_extensions: &[String],
@@ -1099,9 +1155,13 @@ fn run_sync_on_date(
         // Already linked: read MAL's current progress for this one anime.
         throttle(&mut is_first_call, delay);
         let result = fetch_anime_status(client, bearer_token, mal_id).and_then(|status| {
+            let not_single = loose_title.is_some() && status.num_episodes != 1;
+            if !not_single && has_changes(local, &status, local_finished) && !on_disk(root, name) {
+                return Ok(Err(OutcomeKind::Missing));
+            }
             store_total(state, root, name, status.num_episodes);
-            if loose_title.is_some() && status.num_episodes != 1 {
-                return Ok(None);
+            if not_single {
+                return Ok(Err(OutcomeKind::NotSingleEpisode));
             }
             merge_and_maybe_update(
                 client,
@@ -1112,15 +1172,15 @@ fn run_sync_on_date(
                 local_finished,
                 sync_date,
             )
-            .map(Some)
+            .map(Ok)
         });
         match result {
-            Ok(None) => outcomes.push(SeriesOutcome {
+            Ok(Err(kind)) => outcomes.push(SeriesOutcome {
                 root: root.clone(),
                 name: name.clone(),
-                kind: OutcomeKind::NotSingleEpisode,
+                kind,
             }),
-            Ok(Some((action, status))) => {
+            Ok(Ok((action, status))) => {
                 apply_merge_result(state, root, name, action);
                 outcomes.push(SeriesOutcome {
                     root: root.clone(),
@@ -1371,6 +1431,7 @@ mod tests {
             "token",
             state,
             targets,
+            &|_, _| true,
             Duration::ZERO,
             THRESHOLD,
             &video_exts(),
@@ -1724,6 +1785,86 @@ mod tests {
     }
 
     #[test]
+    fn a_linked_series_is_looked_up_on_disk_only_when_something_would_change() {
+        // Cursor 9 means 8 watched. (MAL status, watched, action, status set, PATCH body)
+        let cases = [
+            // Bug: every sync woke the drive of a symlinked series.
+            ("watching", 8, MergeAction::NoOp, None, None),
+            (
+                "watching",
+                5,
+                MergeAction::Push(8),
+                None,
+                Some("num_watched_episodes=8"),
+            ),
+            ("watching", 10, MergeAction::Pull(10), None, None),
+            (
+                "plan_to_watch",
+                8,
+                MergeAction::RemoteStatus(MalListStatus::Watching),
+                Some(MalListStatus::Watching),
+                Some("status=watching&start_date=2026-09-23"),
+            ),
+        ];
+        for (mal_status, watched, action, status, body) in cases {
+            for present in [true, false] {
+                let label = format!("{mal_status} {watched}, present: {present}");
+                let client = FakeClient::new();
+                client.push_status_response(200, &status_json(42, mal_status, watched, Some(12)));
+                let mut state = linked_state(rec(Status::InProgress, 9, None));
+                let before = state.clone();
+                let asked = RefCell::new(Vec::new());
+
+                let outcomes = run_sync_on_date(
+                    &client,
+                    "token",
+                    &mut state,
+                    &[target("One Piece")],
+                    &|root, name| {
+                        asked
+                            .borrow_mut()
+                            .push((root.to_string(), name.to_string()));
+                        present
+                    },
+                    Duration::ZERO,
+                    THRESHOLD,
+                    &video_exts(),
+                    DATE,
+                );
+
+                let changes = action != MergeAction::NoOp;
+                let missing = changes && !present;
+                let expected = if missing {
+                    OutcomeKind::Missing
+                } else {
+                    OutcomeKind::Merged {
+                        mal_id: 42,
+                        action,
+                        status,
+                    }
+                };
+                assert_eq!(outcomes.len(), 1, "{label}");
+                assert_eq!(outcomes[0].kind, expected, "{label}");
+                let lookups = if changes {
+                    vec![target("One Piece")]
+                } else {
+                    vec![]
+                };
+                assert_eq!(*asked.borrow(), lookups, "{label}");
+                let patches: Vec<_> = body
+                    .filter(|_| !missing)
+                    .map(|b| patch(42, b))
+                    .into_iter()
+                    .collect();
+                assert_eq!(*client.patch_calls.borrow(), patches, "{label}");
+                if missing {
+                    assert_eq!(state, before, "{label}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn only_a_completed_record_ever_completes_or_reaches_its_cursor_on_mal() {
         let mal_states = [
             status_json(42, "plan_to_watch", 0, Some(12)),
@@ -1829,6 +1970,7 @@ mod tests {
                 "token",
                 &mut state,
                 &[target("One Piece")],
+                &|_, _| true,
                 Duration::ZERO,
                 THRESHOLD,
                 &video_exts(),
@@ -1860,6 +2002,7 @@ mod tests {
             "token",
             &mut state,
             &[target("One Piece")],
+            &|_, _| true,
             Duration::ZERO,
             THRESHOLD,
             &video_exts(),
@@ -1885,6 +2028,7 @@ mod tests {
                 "token",
                 &mut state,
                 &[target("One Piece")],
+                &|_, _| true,
                 Duration::ZERO,
                 THRESHOLD,
                 &video_exts(),
@@ -1905,6 +2049,7 @@ mod tests {
                 "token",
                 &mut state,
                 &[target("One Piece")],
+                &|_, _| true,
                 Duration::ZERO,
                 THRESHOLD,
                 &video_exts(),
@@ -2068,6 +2213,7 @@ mod tests {
             "token",
             &mut State::default(),
             &[],
+            &|_, _| true,
             Duration::ZERO,
             THRESHOLD,
             &video_exts(),
@@ -2255,6 +2401,42 @@ mod tests {
                 (stored[5].clone(), "Other".to_string()),
             ])
         );
+    }
+
+    #[test]
+    fn eligible_targets_defer_the_disk_check_only_for_a_symlinked_series_with_a_mal_link() {
+        let (dir, config) = tracked(&["Anime"], &["Anime"]);
+        let root = at(dir.path(), "Anime");
+        std::os::unix::fs::symlink(dir.path().join("gone"), dir.path().join("Anime/Dangling"))
+            .unwrap();
+        // (name, has a MAL link, eligible)
+        for (name, linked, eligible) in [
+            ("Dangling", true, true),
+            ("Dangling", false, false),
+            ("Deleted", true, false),
+        ] {
+            let mal_link = MalLink {
+                root: root.clone(),
+                ..link(name, 42, None)
+            };
+            let state = state_of(
+                vec![series_at(&root, name, Status::InProgress)],
+                linked.then_some(mal_link).into_iter().collect(),
+            );
+            let expected: Vec<_> = eligible
+                .then(|| (root.clone(), name.to_string()))
+                .into_iter()
+                .collect();
+            assert_eq!(
+                eligible_targets(&state, &config, Some(dir.path())),
+                expected,
+                "{name}, linked: {linked}"
+            );
+            assert!(
+                !is_on_disk(&config, &root, name, Some(dir.path())),
+                "{name}"
+            );
+        }
     }
 
     #[test]
@@ -2612,6 +2794,7 @@ mod tests {
             "token",
             &mut state,
             &[ani_target("Blue Lock")],
+            &|_, _| true,
             Duration::ZERO,
             THRESHOLD,
             &video_exts(),
@@ -2643,6 +2826,7 @@ mod tests {
             "token",
             &mut state,
             &[ani_target("Blue Lock")],
+            &|_, _| true,
             Duration::ZERO,
             THRESHOLD,
             &video_exts(),
