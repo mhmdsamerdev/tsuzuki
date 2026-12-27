@@ -108,7 +108,8 @@ fn dispatch(
             exclude_command(&paths, root.as_deref(), config, config_path)
         }
         Command::Sync { action } => match action {
-            None => sync_command(config, state_path, home),
+            None => sync_command(false, config, state_path, home),
+            Some(SyncCommand::Status) => sync_command(true, config, state_path, home),
             Some(SyncCommand::Login) => sync_login_command(config),
             Some(SyncCommand::Link {
                 series,
@@ -1628,7 +1629,15 @@ fn refreshing_client<'a>(
 /// merges progress. Paused and orphaned records are filtered before MAL
 /// authentication, so nothing eligible means no network work. One series
 /// failing never aborts the run.
-fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> ExitCode {
+///
+/// `preview` is `tsuzuki sync status`: the same run on the in-memory state, with
+/// nothing sent to MAL and the result printed instead of saved.
+fn sync_command(
+    preview: bool,
+    config: &Config,
+    state_path: &Path,
+    home: Option<&Path>,
+) -> ExitCode {
     let mut state = match reconcile_state(config, state_path, home) {
         Ok(v) => v,
         Err(code) => return code,
@@ -1644,7 +1653,12 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         return ExitCode::SUCCESS;
     }
 
-    if let Err(code) = require_curl("tsuzuki sync") {
+    let command = if preview {
+        "tsuzuki sync status"
+    } else {
+        "tsuzuki sync"
+    };
+    if let Err(code) = require_curl(command) {
         return code;
     }
 
@@ -1658,9 +1672,12 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         Err(code) => return code,
     };
 
+    let read_only = mal::ReadOnlyClient(&client);
+    let sync_client: &dyn mal::MalHttpClient = if preview { &read_only } else { &client };
+
     let before = state.clone();
     let outcomes = sync::run_sync(
-        &client,
+        sync_client,
         &access_token,
         &mut state,
         &targets,
@@ -1681,7 +1698,8 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         sync::apply_synced_progress(config, &mut state, &outcomes, home)
     };
 
-    if state != before
+    if !preview
+        && state != before
         && let Err(e) = state::write(state_path, &state)
     {
         return fail(&format!(
@@ -1708,13 +1726,15 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
         // completed was completed by it.
         let completed = local_advance.is_some()
             && record.is_some_and(|record| record.status == Status::Completed);
-        detail_lines.extend(sync_outcome_lines(
-            outcome,
-            local_advance
-                .as_ref()
-                .map(|(watched, label)| (*watched, label.as_str())),
-            completed,
-        ));
+        let advance = local_advance
+            .as_ref()
+            .map(|(watched, label)| (*watched, label.as_str()));
+        let will_link = preview && before.find_mal_link(&outcome.root, &outcome.name).is_none();
+        detail_lines.extend(if preview {
+            sync_status_lines(outcome, advance, completed, will_link)
+        } else {
+            sync_outcome_lines(outcome, advance, completed)
+        });
         match &outcome.kind {
             sync::OutcomeKind::Merged {
                 action: sync::MergeAction::Push(_) | sync::MergeAction::Pull(_),
@@ -1727,7 +1747,7 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
             sync::OutcomeKind::Merged {
                 action: sync::MergeAction::NoOp,
                 ..
-            } if local_advance.is_some() => synced += 1,
+            } if local_advance.is_some() || will_link => synced += 1,
             sync::OutcomeKind::Merged {
                 action: sync::MergeAction::NoOp,
                 ..
@@ -1749,9 +1769,14 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
     if !detail_lines.is_empty() {
         println!();
     }
+    let (heading, verb) = if preview {
+        ("Sync status", "to sync")
+    } else {
+        ("Sync complete", "synced")
+    };
     println!(
-        "Sync complete: {}",
-        sync_summary_line(synced, needs_linking, failed)
+        "{heading}: {}",
+        sync_summary_line(synced, verb, needs_linking, failed)
     );
     if client.refresh_failed() {
         eprintln!("⚠ MyAnimeList rejected the stored token — run `tsuzuki sync login` again");
@@ -1765,11 +1790,12 @@ fn sync_command(config: &Config, state_path: &Path, home: Option<&Path>) -> Exit
 }
 
 /// Comma-joined summary with zero-count categories omitted, e.g.
-/// "1 synced, 2 need manual linking". `synced` counts only real changes.
-fn sync_summary_line(synced: u32, needs_linking: u32, failed: u32) -> String {
+/// "1 synced, 2 need manual linking". `synced` counts only real changes, and
+/// `verb` names them.
+fn sync_summary_line(synced: u32, verb: &str, needs_linking: u32, failed: u32) -> String {
     let mut parts = Vec::new();
     if synced > 0 {
-        parts.push(format!("{synced} synced"));
+        parts.push(format!("{synced} {verb}"));
     }
     if needs_linking > 0 {
         parts.push(format!("{needs_linking} need manual linking"));
@@ -1875,6 +1901,57 @@ fn sync_outcome_lines(
             vec![format!("✗ {name} — can't reach MyAnimeList: {reason}")]
         }
     }
+}
+
+/// [`sync_outcome_lines`] for `sync status`: changes read as pending and carry
+/// no `✓`. `will_link` is whether `sync` would also save a new MAL link.
+fn sync_status_lines(
+    outcome: &sync::SeriesOutcome,
+    local_advance: Option<(u32, &str)>,
+    completed: bool,
+    will_link: bool,
+) -> Vec<String> {
+    let sync::OutcomeKind::Merged {
+        mal_id,
+        action,
+        status,
+    } = &outcome.kind
+    else {
+        return sync_outcome_lines(outcome, local_advance, completed);
+    };
+    let mut parts = Vec::new();
+    if will_link {
+        parts.push(format!("will link to MAL #{mal_id}"));
+    }
+    if let sync::MergeAction::Push(n) = action {
+        let status = status
+            .map(|s| format!(", {}", s.display_name()))
+            .unwrap_or_default();
+        parts.push(format!("MAL will be set to episode {n}{status}"));
+    }
+    if completed {
+        parts.push("will be completed (from MAL)".to_string());
+    }
+    match (action, local_advance) {
+        (sync::MergeAction::Push(_), _) => {}
+        (_, Some((watched, label))) if !completed => parts.push(format!(
+            "MAL is at episode {watched}, resume will move to {label}"
+        )),
+        (sync::MergeAction::Pull(n), None) => {
+            parts.push(format!("MAL is at episode {n}, nothing newer to resume"));
+        }
+        _ => {}
+    }
+    if let (false, Some(status)) = (matches!(action, sync::MergeAction::Push(_)), status) {
+        parts.push(format!(
+            "MAL status will be set to {}",
+            status.display_name()
+        ));
+    }
+    if parts.is_empty() {
+        return Vec::new();
+    }
+    vec![format!("{} — {}", outcome.name, parts.join("; "))]
 }
 
 /// `tsuzuki sync link <series> --mal-id <id> [--root <root>]`: manual link
@@ -2317,16 +2394,24 @@ mod tests {
             status,
         };
 
-        // (action, status set on MAL, (watched, resume label), completed, line)
+        // (action, status set on MAL, (watched, resume label), completed, line, pending line)
         let cases = [
-            (NoOp, None, None, false, ""),
-            (Push(5), None, None, false, "MAL updated to episode 5"),
+            (NoOp, None, None, false, "", ""),
+            (
+                Push(5),
+                None,
+                None,
+                false,
+                "MAL updated to episode 5",
+                "MAL will be set to episode 5",
+            ),
             (
                 Push(5),
                 Some(Watching),
                 None,
                 false,
                 "MAL updated to episode 5, now Watching",
+                "MAL will be set to episode 5, Watching",
             ),
             (
                 Push(28),
@@ -2334,6 +2419,7 @@ mod tests {
                 None,
                 false,
                 "MAL updated to episode 28, now Completed",
+                "MAL will be set to episode 28, Completed",
             ),
             // Push and pull once printed the same line.
             (
@@ -2342,6 +2428,7 @@ mod tests {
                 Some((12, "ep. 13")),
                 false,
                 "MAL is at episode 12, resume moved to ep. 13",
+                "MAL is at episode 12, resume will move to ep. 13",
             ),
             (
                 Pull(12),
@@ -2349,12 +2436,14 @@ mod tests {
                 Some((12, "S02E01")),
                 false,
                 "MAL is at episode 12, resume moved to S02E01",
+                "MAL is at episode 12, resume will move to S02E01",
             ),
             (
                 Pull(12),
                 None,
                 None,
                 false,
+                "MAL is at episode 12, nothing newer to resume",
                 "MAL is at episode 12, nothing newer to resume",
             ),
             (
@@ -2363,6 +2452,7 @@ mod tests {
                 None,
                 false,
                 "MAL is at episode 12, nothing newer to resume; MAL status set to Completed",
+                "MAL is at episode 12, nothing newer to resume; MAL status will be set to Completed",
             ),
             (
                 NoOp,
@@ -2370,6 +2460,7 @@ mod tests {
                 Some((9, "ep. 10")),
                 false,
                 "MAL is at episode 9, resume moved to ep. 10",
+                "MAL is at episode 9, resume will move to ep. 10",
             ),
             (
                 NoOp,
@@ -2377,6 +2468,7 @@ mod tests {
                 Some((12, "ep. 12")),
                 true,
                 "completed (from MAL)",
+                "will be completed (from MAL)",
             ),
             (
                 RemoteStatus(Watching),
@@ -2384,6 +2476,7 @@ mod tests {
                 None,
                 false,
                 "MAL status set to Watching",
+                "MAL status will be set to Watching",
             ),
             (
                 RemoteStatus(Watching),
@@ -2391,9 +2484,10 @@ mod tests {
                 Some((9, "ep. 10")),
                 false,
                 "MAL is at episode 9, resume moved to ep. 10; MAL status set to Watching",
+                "MAL is at episode 9, resume will move to ep. 10; MAL status will be set to Watching",
             ),
         ];
-        for (action, status, advance, completed, line) in cases {
+        for (action, status, advance, completed, line, pending) in cases {
             let expected: Vec<String> = Some(line)
                 .filter(|line| !line.is_empty())
                 .map(|line| format!("✓ Hinamatsuri — {line}"))
@@ -2408,6 +2502,25 @@ mod tests {
                 expected,
                 "{action:?} {status:?} {advance:?}"
             );
+
+            let hinamatsuri = outcome("Hinamatsuri", merged(action, status));
+            for (will_link, link) in [(false, ""), (true, "will link to MAL #36207")] {
+                let line = [link, pending]
+                    .into_iter()
+                    .filter(|part| !part.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                let expected: Vec<String> = Some(line)
+                    .filter(|line| !line.is_empty())
+                    .map(|line| format!("Hinamatsuri — {line}"))
+                    .into_iter()
+                    .collect();
+                assert_eq!(
+                    sync_status_lines(&hinamatsuri, advance, completed, will_link),
+                    expected,
+                    "{action:?} {status:?} {advance:?} link: {will_link}"
+                );
+            }
         }
 
         let offline = outcome(
@@ -2425,8 +2538,8 @@ mod tests {
             Some("  3 more skipped — try again when online".to_string())
         );
         assert_eq!(sync_skipped_line(2, 2), None);
-        assert_eq!(sync_summary_line(0, 0, 0), "already up to date");
-        assert_eq!(sync_summary_line(1, 0, 1), "1 synced, 1 failed");
+        assert_eq!(sync_summary_line(0, "synced", 0, 0), "already up to date");
+        assert_eq!(sync_summary_line(1, "synced", 0, 1), "1 synced, 1 failed");
     }
 
     #[test]

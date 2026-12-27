@@ -748,6 +748,76 @@ fn sync_without_a_login_fails_cleanly_and_only_for_eligible_series() {
     );
 }
 
+/// The fake `curl` answers like MAL and logs each request, so nothing leaves the machine.
+#[test]
+#[cfg(unix)]
+fn sync_status_shows_the_pending_changes_that_only_sync_then_makes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home_dir = testutil::tempdir().unwrap();
+    let home = home_dir.path();
+    let file = home.join("Anime/Monster/ep03.mkv");
+    touch(&file);
+    add_root(home, &home.join("Anime"));
+    write_quit_entry(home, "entry", &file, 300.0);
+    run_ok(home, &["list"]);
+    fs::write(
+        state_path(home).with_file_name("mal_token.toml"),
+        "access_token = \"a\"\nrefresh_token = \"r\"\nexpires_at = 99999999999\n",
+    )
+    .unwrap();
+
+    let (curl, requests) = (home.join("bin/curl"), home.join("requests"));
+    fs::create_dir_all(home.join("bin")).unwrap();
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+[ "$1" = --version ] && exit 0
+while read -r line; do printf '%s\n' "$line" >> "$HOME/requests"; done
+printf '%s\nhttps://mal.invalid\n200' '{"data":[{"node":{"id":19,"title":"Monster","num_episodes":74},"list_status":{"status":"plan_to_watch","num_episodes_watched":1}}]}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut path = home.join("bin").into_os_string();
+    path.push(":");
+    path.push(std::env::var_os("PATH").unwrap_or_default());
+    let run_online = |args: &[&str]| {
+        let out = Command::new(tsuzuki_bin())
+            .args(args)
+            .env("HOME", home)
+            .env("PATH", &path)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", stderr_of(&out));
+        stdout_of(&out)
+    };
+    let patches = || {
+        fs::read_to_string(&requests)
+            .unwrap()
+            .matches("PATCH")
+            .count()
+    };
+    let before = snapshot(home);
+
+    assert_eq!(
+        run_online(&["sync", "status"]),
+        "Monster — will link to MAL #19; MAL will be set to episode 2, Watching\n\n\
+         Sync status: 1 to sync\n"
+    );
+    assert_eq!(patches(), 0);
+    assert_eq!(snapshot(home), before);
+
+    assert_eq!(
+        run_online(&["sync"]),
+        "✓ Monster — MAL updated to episode 2, now Watching\n\nSync complete: 1 synced\n"
+    );
+    assert_eq!(patches(), 1);
+    assert_ne!(snapshot(home), before);
+}
+
 #[test]
 fn a_series_dropped_at_any_depth_is_never_synced() {
     // Dropped mid ep1; right after ep1 finished; mid the last episode.

@@ -985,8 +985,8 @@ pub fn eligible_targets(
 /// The bulk list is fetched at most once per run, if some target is unlinked or
 /// there are at least `LIST_FETCH_MIN_TARGETS`. A linked series it shows to be
 /// up to date needs no call of its own; any other is read again right before it
-/// is merged. If MAL rejects the list, every unlinked series fails with its
-/// error and linked ones are looked up one by one.
+/// is merged, unless `client` sends no updates. If MAL rejects the list, every
+/// unlinked series fails with its error and linked ones are looked up one by one.
 ///
 /// `on_disk` is asked about an already linked series only once MAL's answer
 /// shows there is something to sync.
@@ -1113,7 +1113,8 @@ fn run_sync_on_date(
                             // The list entry already carries the watched
                             // count; no extra GET.
                             let remote = AnimeStatus::from(entry);
-                            if has_changes(local, &remote, local_finished) {
+                            if client.sends_updates() && has_changes(local, &remote, local_finished)
+                            {
                                 throttle(&mut last_start, delay);
                             }
                             match merge_and_maybe_update(
@@ -1184,7 +1185,11 @@ fn run_sync_on_date(
             _ => None,
         }
         .map(AnimeStatus::from)
-        .filter(|status| is_not_single(status) || !has_changes(local, status, local_finished));
+        .filter(|status| {
+            !client.sends_updates()
+                || is_not_single(status)
+                || !has_changes(local, status, local_finished)
+        });
         let current = match listed {
             Some(status) => Ok(status),
             None => {
@@ -2143,6 +2148,45 @@ mod tests {
                 "{since} ms"
             );
         }
+    }
+
+    /// `sync status` once waited out the request gap for updates it never sends.
+    #[test]
+    fn a_read_only_run_fetches_only_the_list_and_never_waits() {
+        let client = FakeClient::new();
+        client.push_list_response(
+            200,
+            r#"{"data":[
+                {"node":{"id":1,"title":"Show A","num_episodes":12},"list_status":{"status":"watching","num_episodes_watched":5}},
+                {"node":{"id":2,"title":"Show B","num_episodes":12},"list_status":{"status":"watching","num_episodes_watched":5}}
+            ]}"#,
+        );
+        let mut state = three_linked();
+        state.series.truncate(2);
+        state.mal_links.truncate(1);
+        let delay = Duration::from_secs(5);
+        let started = Instant::now();
+
+        let outcomes = run_sync_on_date(
+            &crate::mal::ReadOnlyClient(&client),
+            "token",
+            &mut state,
+            &[target("Show A"), target("Show B")],
+            &|_, _| true,
+            delay,
+            THRESHOLD,
+            &video_exts(),
+            DATE,
+        );
+
+        assert!(started.elapsed() < delay, "waited for an unsent update");
+        let kinds: Vec<_> = outcomes.into_iter().map(|o| o.kind).collect();
+        assert_eq!(
+            kinds,
+            [1, 2].map(|id| merged(id, MergeAction::Push(8))).to_vec()
+        );
+        assert_eq!(client.get_calls.borrow().len(), 1);
+        assert!(client.patch_calls.borrow().is_empty());
     }
 
     /// Shows A to C are at 8 watched locally. `listed` is MAL's watched count
