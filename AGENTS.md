@@ -37,7 +37,7 @@ Not a player, library manager, or MAL replacement. Maintenance mode: fixes, smal
 - A series is a depth-1 directory under a tracked root, or a video file directly in it (a one-episode series). Its name is the entry name verbatim. Odd layouts become their own root.
 - Thresholds are flat seconds (`resume_seconds`, `completion_remaining_seconds`), never percentages. Every tunable has a config field.
 - A moved or deleted series folder is a new series. The old record stays inert until `doctor --fix --forget-orphans`. No rename detection.
-- `Completed` is set only by reconcile when the final episode finishes, or for ani-cli shows by `resume` when ani-cli reports `Invalid episode!` (see "ani-cli source"); `pause`/`drop` reject it. Paused and dropped series are excluded from sync. `pause`/`drop` never zero the stored position.
+- `Completed` is set only by reconcile when the final episode finishes, by `sync` for a local series when MAL's watched count reaches its total and that is the last episode on disk, or for ani-cli shows by `resume` when ani-cli reports `Invalid episode!` (see "ani-cli source"); `pause`/`drop` reject it. Paused and dropped series are excluded from sync. `pause`/`drop` never zero the stored position.
 - Every state-touching command reconciles with mpv through the one shared function, then acts.
 - Series-ness is decided only by `series::is_series_dir`. No ad-hoc `join(..).is_dir()` for series.
 - Symlinks are followed everywhere, with cycle protection. Roots are stored as the user typed them.

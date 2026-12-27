@@ -552,8 +552,9 @@ fn advance_ani_cli_cursor(record: &mut SeriesRecord, watched_episodes: u32) -> b
 ///
 /// The ordered file list is authoritative; anitomy only finds the first entry
 /// numbered above the watched count. The cursor never moves backward. Dropped
-/// and completed records are left alone, and so is a record whose next episode
-/// isn't on disk yet (`mal_episode_awareness` lets a later sync retry).
+/// and completed records are left alone. With no such entry, the record is
+/// completed if [`is_whole_run`]; otherwise the next episode isn't on disk yet
+/// (`mal_episode_awareness` lets a later sync retry).
 fn advance_local_cursor(
     config: &Config,
     state: &mut State,
@@ -599,27 +600,47 @@ fn advance_local_cursor(
     };
 
     let identities = anitomy::episode_identity(&ordered);
-    let Some(next_index) = identities
+    let next = identities
         .iter()
-        .position(|identity| identity.episode_number > watched_episodes)
-    else {
-        return false;
+        .position(|identity| identity.episode_number > watched_episodes);
+    let total = state
+        .find_mal_link(root, name)
+        .and_then(|link| link.total_episodes);
+    let (next_index, finished) = match next {
+        Some(index) if index > current_index => (index, false),
+        None if total.is_some_and(|t| is_whole_run(&identities, watched_episodes, t)) => {
+            (identities.len() - 1, true)
+        }
+        _ => return false,
     };
-    if next_index <= current_index {
-        return false;
-    }
 
     let next_relative = ordered[next_index]
         .strip_prefix(&expanded_root)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| name.to_string());
     let record = &mut state.series[record_index];
+    if finished {
+        record.status = Status::Completed;
+    }
     record.current_relative_path = next_relative;
     record.position_seconds = 0.0;
     record.episode_number = Some(identities[next_index].episode_number);
     record.season_number = identities[next_index].season;
     record.updated_at = now_unix();
     true
+}
+
+/// Whether `watched` covers MAL's `total` and the files are that same run: one
+/// season, ending on episode `total` with none numbered above it.
+fn is_whole_run(identities: &[anitomy::EpisodeIdentity], watched: u32, total: u32) -> bool {
+    let Some(last) = identities.last() else {
+        return false;
+    };
+    watched >= total
+        && last.episode_number == total
+        && identities
+            .iter()
+            .all(|i| i.episode_number <= total && i.season == last.season)
 }
 
 /// Advances the local cursor for every merged outcome and returns
@@ -2327,6 +2348,86 @@ mod tests {
             Some(dir.path())
         ));
         assert_eq!(state, before);
+    }
+
+    #[test]
+    fn synced_mal_progress_completes_a_series_only_when_total_and_files_agree() {
+        use Status::{Completed, Dropped, InProgress};
+        let full: &[&str] = &["S01E01", "S01E02", "S01E03"];
+        // (label, files, MAL total, watched, status, position, completes)
+        type Case<'a> = (&'a str, &'a [&'a str], Option<u32>, u32, Status, f64, bool);
+        let cases: [Case; 8] = [
+            // Bug: MAL at 3/3 left the series in progress on its finale.
+            ("on the finale", full, Some(3), 3, InProgress, 0.0, true),
+            ("mid-finale", full, Some(3), 3, InProgress, 600.0, true),
+            ("below total", full, Some(3), 2, InProgress, 600.0, false),
+            (
+                "folder short of total",
+                full,
+                Some(4),
+                4,
+                InProgress,
+                0.0,
+                false,
+            ),
+            (
+                "files above total",
+                full,
+                Some(2),
+                3,
+                InProgress,
+                0.0,
+                false,
+            ),
+            (
+                "mixed seasons",
+                &["S01E01", "S01E02", "S02E03"],
+                Some(3),
+                3,
+                InProgress,
+                0.0,
+                false,
+            ),
+            ("unknown total", full, None, 3, InProgress, 0.0, false),
+            ("dropped", full, Some(3), 3, Dropped, 0.0, false),
+        ];
+        for (label, files, total, watched, status, position, completes) in cases {
+            let (dir, config) = tracked(&["Anime/Yomi"], &["Anime"]);
+            for file in files {
+                fs::File::create(dir.path().join(format!("Anime/Yomi/Yomi - {file}.mkv"))).unwrap();
+            }
+            let root = at(dir.path(), "Anime");
+            let mut record = series_at(&root, "Yomi", status);
+            record.current_relative_path = format!("Yomi/Yomi - {}.mkv", files[2]);
+            record.episode_number = Some(3);
+            record.position_seconds = position;
+            record.mal_episode_awareness = Some(watched);
+            let mut expected = record.clone();
+            let mut state = state_of(
+                vec![record],
+                vec![MalLink {
+                    root: root.clone(),
+                    ..link("Yomi", 42, total)
+                }],
+            );
+            let outcomes = vec![SeriesOutcome {
+                root: root.clone(),
+                name: "Yomi".to_string(),
+                kind: merged(42, MergeAction::NoOp),
+            }];
+
+            let advanced = apply_synced_progress(&config, &mut state, &outcomes, Some(dir.path()));
+
+            if completes {
+                assert!(state.series[0].updated_at > expected.updated_at, "{label}");
+                expected.status = Completed;
+                expected.position_seconds = 0.0;
+                expected.season_number = Some(1);
+                expected.updated_at = state.series[0].updated_at;
+            }
+            assert_eq!(state.series, vec![expected], "{label}");
+            assert_eq!(advanced.len(), usize::from(completes), "{label}");
+        }
     }
 
     // --- ani-cli series ---
