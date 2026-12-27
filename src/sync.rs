@@ -6,7 +6,7 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Local;
 use serde::Deserialize;
@@ -22,18 +22,25 @@ use crate::state::{MalLink, SeriesRecord, State, Status, now_unix};
 
 pub const API_BASE: &str = "https://api.myanimelist.net/v2";
 
-/// Pause between consecutive MAL API calls within one `sync` run. Not a
-/// config field; tests pass `Duration::ZERO`.
+/// Minimum time between the starts of consecutive series' MAL calls within one
+/// `sync` run. Not a config field; tests pass `Duration::ZERO`.
 pub const API_CALL_DELAY: Duration = Duration::from_millis(300);
 
-/// Sleeps `delay` before every call except the first of a call sequence;
-/// `is_first` is threaded through the sequence.
-fn throttle(is_first: &mut bool, delay: Duration) {
-    if *is_first {
-        *is_first = false;
-    } else {
-        std::thread::sleep(delay);
+/// Fewest linked series for which one list fetch replaces a lookup each. The
+/// list is a much larger response, and a changed series is still looked up.
+const LIST_FETCH_MIN_TARGETS: usize = 3;
+
+/// Waits until `delay` has passed since the previous call started, then marks
+/// this call's start in `last_start` (`None` before the first call).
+fn throttle(last_start: &mut Option<Instant>, delay: Duration) {
+    if let Some(start) = *last_start {
+        std::thread::sleep(remaining_wait(start.elapsed(), delay));
     }
+    *last_start = Some(Instant::now());
+}
+
+fn remaining_wait(since_last_start: Duration, delay: Duration) -> Duration {
+    delay.saturating_sub(since_last_start)
 }
 
 // --- Title normalization, exact-match linking, similarity ranking ---
@@ -321,10 +328,11 @@ const MAX_LIST_PAGES: usize = 200;
 
 /// Fetches the user's full anime list, following `paging.next`. The requested
 /// fields cover linking, merging and status transitions, so a freshly linked
-/// series needs no second lookup.
+/// or unchanged series needs no lookup of its own.
 pub fn fetch_anime_list(
     client: &dyn MalHttpClient,
     bearer_token: &str,
+    last_start: &mut Option<Instant>,
     delay: Duration,
 ) -> Result<Vec<AnimeListEntry>, SyncApiError> {
     let mut entries = Vec::new();
@@ -334,10 +342,9 @@ pub fn fetch_anime_list(
         ("limit", "1000"),
         ("nsfw", "true"),
     ];
-    let mut is_first = true;
 
     for _ in 0..MAX_LIST_PAGES {
-        throttle(&mut is_first, delay);
+        throttle(last_start, delay);
         let resp = client
             .get(&url, bearer_token, &query)
             .map_err(|e| SyncApiError::Transport(e.to_string()))?;
@@ -379,6 +386,17 @@ pub struct AnimeStatus {
     pub num_episodes_watched: u32,
     pub num_episodes: u32,
     pub status: MalListStatus,
+}
+
+impl From<&AnimeListEntry> for AnimeStatus {
+    fn from(entry: &AnimeListEntry) -> Self {
+        AnimeStatus {
+            on_list: true,
+            num_episodes_watched: entry.num_episodes_watched,
+            num_episodes: entry.num_episodes,
+            status: entry.status,
+        }
+    }
 }
 
 /// One anime's list status by ID. Validates `sync link --mal-id` and reads
@@ -964,9 +982,11 @@ pub fn eligible_targets(
 /// failing doesn't abort the rest. `targets` should come from
 /// [`eligible_targets`].
 ///
-/// The bulk list is fetched at most once per run, and only if some target is
-/// unlinked. If that fetch fails, every unlinked series fails with its error;
-/// linked series are unaffected.
+/// The bulk list is fetched at most once per run, if some target is unlinked or
+/// there are at least `LIST_FETCH_MIN_TARGETS`. A linked series it shows to be
+/// up to date needs no call of its own; any other is read again right before it
+/// is merged. If MAL rejects the list, every unlinked series fails with its
+/// error and linked ones are looked up one by one.
 ///
 /// `on_disk` is asked about an already linked series only once MAL's answer
 /// shows there is something to sync.
@@ -1025,11 +1045,18 @@ fn run_sync_on_date(
         return Vec::new();
     }
 
-    let needs_list = targets
-        .iter()
-        .any(|(root, name)| state.find_mal_link(root, name).is_none());
+    let mut last_start = None;
+    let needs_list = targets.len() >= LIST_FETCH_MIN_TARGETS
+        || targets
+            .iter()
+            .any(|(root, name)| state.find_mal_link(root, name).is_none());
     let list: Option<Result<Vec<AnimeListEntry>, SyncApiError>> = if needs_list {
-        Some(fetch_anime_list(client, bearer_token, delay))
+        Some(fetch_anime_list(
+            client,
+            bearer_token,
+            &mut last_start,
+            delay,
+        ))
     } else {
         None
     };
@@ -1040,7 +1067,6 @@ fn run_sync_on_date(
     }
 
     let mut outcomes = Vec::with_capacity(targets.len());
-    let mut is_first_call = list.is_none(); // the list fetch, if any, used the first slot
 
     for (root, name) in targets {
         // A loose video that reaches here is finished, and finishing it is the
@@ -1086,13 +1112,10 @@ fn run_sync_on_date(
                             store_total(state, root, name, entry.num_episodes);
                             // The list entry already carries the watched
                             // count; no extra GET.
-                            let remote = AnimeStatus {
-                                on_list: true,
-                                num_episodes_watched: entry.num_episodes_watched,
-                                num_episodes: entry.num_episodes,
-                                status: entry.status,
-                            };
-                            throttle(&mut is_first_call, delay);
+                            let remote = AnimeStatus::from(entry);
+                            if has_changes(local, &remote, local_finished) {
+                                throttle(&mut last_start, delay);
+                            }
                             match merge_and_maybe_update(
                                 client,
                                 bearer_token,
@@ -1152,10 +1175,25 @@ fn run_sync_on_date(
             },
         };
 
-        // Already linked: read MAL's current progress for this one anime.
-        throttle(&mut is_first_call, delay);
-        let result = fetch_anime_status(client, bearer_token, mal_id).and_then(|status| {
-            let not_single = loose_title.is_some() && status.num_episodes != 1;
+        // Already linked: the list is enough when it leaves nothing to write.
+        // Otherwise read MAL's current progress for this one anime.
+        let is_not_single =
+            |status: &AnimeStatus| loose_title.is_some() && status.num_episodes != 1;
+        let listed = match &list {
+            Some(Ok(entries)) => entries.iter().find(|entry| entry.id == mal_id),
+            _ => None,
+        }
+        .map(AnimeStatus::from)
+        .filter(|status| is_not_single(status) || !has_changes(local, status, local_finished));
+        let current = match listed {
+            Some(status) => Ok(status),
+            None => {
+                throttle(&mut last_start, delay);
+                fetch_anime_status(client, bearer_token, mal_id)
+            }
+        };
+        let result = current.and_then(|status| {
+            let not_single = is_not_single(&status);
             if !not_single && has_changes(local, &status, local_finished) && !on_disk(root, name) {
                 return Ok(Err(OutcomeKind::Missing));
             }
@@ -2093,6 +2131,160 @@ mod tests {
         assert_eq!(state.mal_links, Vec::new());
     }
 
+    // --- how many requests a run makes ---
+
+    #[test]
+    fn remaining_wait_is_only_what_is_left_of_the_delay() {
+        let ms = Duration::from_millis;
+        for (since, expected) in [(0, 300), (299, 1), (300, 0), (301, 0)] {
+            assert_eq!(
+                remaining_wait(ms(since), ms(300)),
+                ms(expected),
+                "{since} ms"
+            );
+        }
+    }
+
+    /// Shows A to C are at 8 watched locally. `listed` is MAL's watched count
+    /// per id on the list (`None`: MAL rejects the list request), `fresh` the
+    /// answers to the single-anime GETs in call order. `gets` names the calls:
+    /// `list` or the id.
+    struct RequestCase {
+        name: &'static str,
+        targets: usize,
+        linked: usize,
+        listed: Option<&'static [(u32, u32)]>,
+        fresh: &'static [(u32, u32)],
+        gets: &'static [&'static str],
+        patches: &'static [(u32, &'static str)],
+        kinds: Vec<OutcomeKind>,
+    }
+
+    #[test]
+    fn a_run_reads_mal_once_unless_a_series_changed_or_the_list_cannot_tell() {
+        let same = |id| merged(id, MergeAction::NoOp);
+        let cases = [
+            RequestCase {
+                name: "two linked are cheaper to read one by one",
+                targets: 2,
+                linked: 2,
+                listed: None,
+                fresh: &[(1, 8), (2, 8)],
+                gets: &["1", "2"],
+                patches: &[],
+                kinds: vec![same(1), same(2)],
+            },
+            RequestCase {
+                name: "three linked, up to date",
+                targets: 3,
+                linked: 3,
+                listed: Some(&[(1, 8), (2, 8), (3, 8)]),
+                fresh: &[],
+                gets: &["list"],
+                patches: &[],
+                kinds: vec![same(1), same(2), same(3)],
+            },
+            RequestCase {
+                name: "one linked, one unlinked without a match",
+                targets: 2,
+                linked: 1,
+                listed: Some(&[(1, 8)]),
+                fresh: &[],
+                gets: &["list"],
+                patches: &[],
+                kinds: vec![same(1), OutcomeKind::NoExactMatch { suggestion: None }],
+            },
+            RequestCase {
+                name: "a changed series is read again before the write",
+                targets: 3,
+                linked: 3,
+                listed: Some(&[(1, 8), (2, 5), (3, 8)]),
+                fresh: &[(2, 5)],
+                gets: &["list", "2"],
+                patches: &[(2, "num_watched_episodes=8")],
+                kinds: vec![same(1), merged(2, MergeAction::Push(8)), same(3)],
+            },
+            RequestCase {
+                name: "a list behind the fresh count never lowers MAL",
+                targets: 3,
+                linked: 3,
+                listed: Some(&[(1, 8), (2, 5), (3, 8)]),
+                fresh: &[(2, 20)],
+                gets: &["list", "2"],
+                patches: &[],
+                kinds: vec![same(1), merged(2, MergeAction::Pull(20)), same(3)],
+            },
+            RequestCase {
+                name: "a linked series missing from the list",
+                targets: 3,
+                linked: 3,
+                listed: Some(&[(1, 8), (2, 8)]),
+                fresh: &[(3, 8)],
+                gets: &["list", "3"],
+                patches: &[],
+                kinds: vec![same(1), same(2), same(3)],
+            },
+            RequestCase {
+                name: "the list request is rejected",
+                targets: 3,
+                linked: 3,
+                listed: None,
+                fresh: &[(1, 8), (2, 8), (3, 8)],
+                gets: &["list", "1", "2", "3"],
+                patches: &[],
+                kinds: vec![same(1), same(2), same(3)],
+            },
+        ];
+        for case in cases {
+            let client = FakeClient::new();
+            client.offline_when_empty.set(true);
+            match case.listed {
+                Some(entries) => {
+                    let data: Vec<String> = entries
+                        .iter()
+                        .map(|(id, watched)| {
+                            format!(
+                                r#"{{"node":{{"id":{id},"title":"T","num_episodes":24}},"list_status":{{"status":"watching","num_episodes_watched":{watched}}}}}"#
+                            )
+                        })
+                        .collect();
+                    client.push_list_response(200, &format!(r#"{{"data":[{}]}}"#, data.join(",")));
+                }
+                None if case.gets[0] == "list" => client.push_list_response(500, "boom"),
+                None => {}
+            }
+            for (id, watched) in case.fresh {
+                client.push_status_response(200, &status_json(*id, "watching", *watched, Some(24)));
+            }
+            let mut state = three_linked();
+            state.mal_links.truncate(case.linked);
+            let targets = ["Show A", "Show B", "Show C"].map(target);
+
+            let outcomes = run_all(&client, &mut state, &targets[..case.targets]);
+
+            let gets: Vec<String> = client
+                .get_calls
+                .borrow()
+                .iter()
+                .map(|url| url.rsplit('/').next().unwrap().replace("animelist", "list"))
+                .collect();
+            assert_eq!(gets, case.gets, "{}", case.name);
+            let patches: Vec<_> = case.patches.iter().map(|(id, b)| patch(*id, b)).collect();
+            assert_eq!(*client.patch_calls.borrow(), patches, "{}", case.name);
+            let kinds: Vec<_> = outcomes.into_iter().map(|o| o.kind).collect();
+            assert_eq!(kinds, case.kinds, "{}", case.name);
+            let synced = case.linked.min(case.targets);
+            assert!(
+                state.mal_links[..synced]
+                    .iter()
+                    .all(|l| l.total_episodes == Some(24)),
+                "{}: {:?}",
+                case.name,
+                state.mal_links
+            );
+        }
+    }
+
     // --- failures ---
 
     #[test]
@@ -2118,7 +2310,7 @@ mod tests {
 
         // Rejected responses everywhere: every series is still reported.
         let client = FakeClient::new();
-        (0..3).for_each(|_| client.push_status_response(500, "boom"));
+        (0..4).for_each(|_| client.push_status_response(500, "boom")); // the list, then each
         let mut state = three_linked();
         let all = [target("Show A"), target("Show B"), target("Show C")];
         let outcomes = run_all(&client, &mut state, &all);
@@ -2139,6 +2331,7 @@ mod tests {
         // Mid-run: Show A syncs, Show B is unreachable, Show C is never tried.
         let client = FakeClient::new();
         client.offline_when_empty.set(true);
+        client.push_list_response(200, r#"{"data":[]}"#);
         client.push_status_response(200, &status_json(1, "watching", 0, None));
         let mut state = three_linked();
         let outcomes = run_all(&client, &mut state, &all);
@@ -2152,7 +2345,7 @@ mod tests {
                 ("Show B", offline()),
             ]
         );
-        assert_eq!(client.get_calls.borrow().len(), 2);
+        assert_eq!(client.get_calls.borrow().len(), 3);
 
         // The list fetch itself: nothing after it is attempted.
         let client = FakeClient::new();
@@ -2877,6 +3070,8 @@ mod tests {
             Listed(u32),
             /// Already linked, read by id.
             Linked(u32),
+            /// Already linked, read from the list.
+            LinkedAndListed(u32),
         }
         let loose = SeriesRecord {
             name: "Movie.mkv".to_string(),
@@ -2915,9 +3110,15 @@ mod tests {
             ),
             (
                 Mal::Linked(0),
-                skipped,
+                skipped.clone(),
                 vec![],
                 vec![link("Movie.mkv", 7, None)],
+            ),
+            (
+                Mal::LinkedAndListed(12),
+                skipped,
+                vec![],
+                vec![link("Movie.mkv", 7, Some(12))],
             ),
         ];
         for (i, (mal, outcome, patches, links)) in cases.into_iter().enumerate() {
@@ -2927,6 +3128,10 @@ mod tests {
                     client.push_list_response(200, &list_json("Movie", 7, 0, total));
                     state_of(vec![loose.clone()], vec![])
                 }
+                Mal::LinkedAndListed(total) => {
+                    client.push_list_response(200, &list_json("Movie", 7, 0, total));
+                    state_of(vec![loose.clone()], vec![link("Movie.mkv", 7, None)])
+                }
                 Mal::Linked(total) => {
                     let total = (total > 0).then_some(total);
                     client.push_status_response(200, &status_json(7, "watching", 0, total));
@@ -2934,7 +3139,12 @@ mod tests {
                 }
             };
 
-            let got = run_all(&client, &mut state, &[target("Movie.mkv")]);
+            // An unlinked target beside it makes the run fetch the list.
+            let targets = match mal {
+                Mal::LinkedAndListed(_) => vec![target("Movie.mkv"), target("Unlinked Show")],
+                Mal::Listed(_) | Mal::Linked(_) => vec![target("Movie.mkv")],
+            };
+            let got = run_all(&client, &mut state, &targets);
 
             assert_eq!(got[0].kind, outcome, "case {i}");
             assert_eq!(*client.patch_calls.borrow(), patches, "case {i}");

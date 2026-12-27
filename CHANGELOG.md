@@ -17,7 +17,11 @@ All notable changes to Tsuzuki are documented here.
 >>>>>>> f6db557 (fix(sync): complete a series when MAL confirms the whole run)
 =======
 - `sync` output now says whether MAL or your resume point changed, and shows MAL status changes.
+<<<<<<< HEAD
 >>>>>>> afd90af (fix(sync): say which side each sync line changed)
+=======
+- `sync` is faster and makes fewer MyAnimeList requests.
+>>>>>>> 080ca33 (fix(sync): stop repeating MAL requests and waits)
 
 ## [v0.3.1]
 
