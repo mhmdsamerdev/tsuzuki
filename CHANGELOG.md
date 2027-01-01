@@ -2,7 +2,7 @@
 
 All notable changes to Tsuzuki are documented here.
 
-## [Unreleased]
+## [v0.4.0]
 
 - Resuming an ani-cli show no longer prints the log path once playback starts.
 - `update` no longer fails with HTTP 403 when GitHub's API rate limit is reached.
