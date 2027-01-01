@@ -2262,13 +2262,12 @@ fn update_command() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    println!("Installing {latest}...");
     match update::run_install() {
         Ok(()) => {
             println!("✓ updated to {latest}");
             ExitCode::SUCCESS
         }
-        Err(e) => fail(&format!("install failed: {e}")),
+        Err(e) => fail(&format!("update failed: {e}")),
     }
 }
 
@@ -2525,13 +2524,11 @@ mod tests {
 
         let offline = outcome(
             "Gurren Lagann",
-            OutcomeKind::Unreachable("no internet connection (DNS lookup failed)".to_string()),
+            OutcomeKind::Unreachable("no internet connection".to_string()),
         );
         assert_eq!(
             sync_outcome_lines(&offline, None, false),
-            vec![
-                "✗ Gurren Lagann — can't reach MyAnimeList: no internet connection (DNS lookup failed)"
-            ]
+            vec!["✗ Gurren Lagann — can't reach MyAnimeList: no internet connection"]
         );
         assert_eq!(
             sync_skipped_line(5, 2),

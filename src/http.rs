@@ -201,7 +201,7 @@ fn parse_output(stdout: &[u8]) -> Option<HttpResponse> {
 fn exit_reason(code: Option<i32>) -> &'static str {
     match code {
         // Couldn't resolve the proxy or the host.
-        Some(5 | 6) => "no internet connection (DNS lookup failed)",
+        Some(5 | 6) => "no internet connection",
         // Couldn't connect, or TLS/certificate trouble.
         Some(7 | 35 | 51 | 53 | 54 | 58 | 59 | 60 | 64 | 66 | 77 | 80 | 82 | 83 | 90 | 91) => {
             "connection failed"
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn exit_reason_maps_each_curl_exit_code_to_its_short_message() {
-        let dns = "no internet connection (DNS lookup failed)";
+        let dns = "no internet connection";
         let cases: Vec<(Option<i32>, &str)> = vec![
             (Some(5), dns),
             (Some(6), dns),
@@ -454,7 +454,7 @@ mod tests {
     #[test]
     fn send_maps_a_failing_curl_exit_code_to_its_reason() {
         for (exit, expected) in [
-            (6, "no internet connection (DNS lookup failed)"),
+            (6, "no internet connection"),
             (7, "connection failed"),
             (28, "timed out"),
             (56, "connection interrupted"),
@@ -761,7 +761,7 @@ mod tests {
         .err()
         .unwrap();
 
-        assert_eq!(err.0, "no internet connection (DNS lookup failed)");
+        assert_eq!(err.0, "no internet connection");
     }
 
     #[test]

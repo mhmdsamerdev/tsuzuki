@@ -2,6 +2,10 @@
 
 All notable changes to Tsuzuki are documented here.
 
+## [Unreleased]
+
+- `update` has cleaner messages and no longer reports success when the download fails.
+
 ## [v0.4.0]
 
 - Resuming an ani-cli show no longer prints the log path once playback starts.

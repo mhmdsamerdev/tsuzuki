@@ -1321,9 +1321,7 @@ mod tests {
             self.get_calls.borrow_mut().push(url.to_string());
             let mut responses = self.get_responses.borrow_mut();
             if responses.is_empty() && self.offline_when_empty.get() {
-                return Err(HttpError(
-                    "no internet connection (DNS lookup failed)".into(),
-                ));
+                return Err(HttpError("no internet connection".into()));
             }
             if responses.is_empty() {
                 panic!("FakeClient: no queued response for get({url})");
@@ -2368,8 +2366,7 @@ mod tests {
 
     #[test]
     fn a_transport_error_stops_the_run_where_it_happens() {
-        let offline =
-            || OutcomeKind::Unreachable("no internet connection (DNS lookup failed)".to_string());
+        let offline = || OutcomeKind::Unreachable("no internet connection".to_string());
         let all = [target("Show A"), target("Show B"), target("Show C")];
 
         // Mid-run: Show A syncs, Show B is unreachable, Show C is never tried.

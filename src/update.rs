@@ -4,7 +4,8 @@
 //! only from [`check_for_update`]; `doctor` and startup never reach it.
 
 use std::fmt;
-use std::process::ExitStatus;
+use std::io::Write;
+use std::process::{Command, Stdio};
 
 use crate::http::{HttpResponse, Method, Request, send};
 
@@ -102,13 +103,12 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// `UpdateAvailable` states the transition because the install follows
-    /// immediately.
+    /// The install follows `UpdateAvailable` immediately.
     pub fn render(&self, current: &str) -> String {
         match self {
             UpdateStatus::UpToDate => format!("✓ up to date — v{current}"),
             UpdateStatus::UpdateAvailable { latest } => {
-                format!("⚠ update available — v{current} → {latest}")
+                format!("Updating v{current} → {latest}...")
             }
             UpdateStatus::Ahead { latest } => {
                 format!("v{current} is ahead of the latest published release ({latest})")
@@ -118,23 +118,22 @@ impl UpdateStatus {
 }
 
 /// `Transport`: GitHub was never reached. `Rejected`: non-2xx response.
-/// `Parse`: a 2xx response that doesn't end on a release page.
-///
-/// `Rejected` keeps only the status; an error page body would just add noise
-/// to the error line.
+/// `NoRelease`: no release page, or a tag that isn't a version.
 #[derive(Debug)]
 pub enum UpdateCheckError {
     Transport(String),
     Rejected(u16),
-    Parse(String),
+    NoRelease,
 }
 
 impl fmt::Display for UpdateCheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            UpdateCheckError::Transport(m) => write!(f, "network error contacting GitHub: {m}"),
-            UpdateCheckError::Rejected(status) => write!(f, "GitHub responded with HTTP {status}"),
-            UpdateCheckError::Parse(m) => write!(f, "could not parse GitHub's response: {m}"),
+            UpdateCheckError::Transport(reason) => write!(f, "{reason}"),
+            UpdateCheckError::Rejected(status) => {
+                write!(f, "GitHub returned HTTP {status}, try again later")
+            }
+            UpdateCheckError::NoRelease => write!(f, "no release found on GitHub"),
         }
     }
 }
@@ -163,16 +162,14 @@ fn parse_latest_release_tag(resp: &HttpResponse) -> Result<String, UpdateCheckEr
         .map(|(_, tag)| tag)
         .filter(|tag| !tag.is_empty() && !tag.contains('/'))
         .map(str::to_string)
-        .ok_or_else(|| UpdateCheckError::Parse("no release found".to_string()))
+        .ok_or(UpdateCheckError::NoRelease)
 }
 
 fn compare_to_latest_tag(
     current: (u32, u32, u32),
     latest_tag: &str,
 ) -> Result<UpdateStatus, UpdateCheckError> {
-    let latest = parse_semver_tag(latest_tag).ok_or_else(|| {
-        UpdateCheckError::Parse(format!("unrecognized release tag format: {latest_tag}"))
-    })?;
+    let latest = parse_semver_tag(latest_tag).ok_or(UpdateCheckError::NoRelease)?;
     Ok(match current.cmp(&latest) {
         std::cmp::Ordering::Less => UpdateStatus::UpdateAvailable {
             latest: latest_tag.to_string(),
@@ -194,41 +191,58 @@ pub fn check_for_update() -> Result<UpdateStatus, UpdateCheckError> {
     compare_to_latest_tag(current, &tag)
 }
 
-/// The install one-liner documented in `README.md`.
-fn install_command_line() -> String {
-    format!("curl -LsSf {} | sh", github_repo().install_script_url())
-}
-
-/// `sh` is assumed present, so a missing one is just `Spawn`.
+/// `Download`: the installer never arrived, so it never ran. `Failed` holds
+/// what the installer wrote to stderr.
 #[derive(Debug)]
 pub enum InstallError {
     Spawn(std::io::Error),
-    NonZeroExit(ExitStatus),
+    Download,
+    Failed(String),
 }
 
 impl fmt::Display for InstallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            InstallError::Spawn(e) => write!(f, "could not launch the installer: {e}"),
-            InstallError::NonZeroExit(status) => {
-                write!(f, "installer exited with {status}")
+            InstallError::Spawn(e) => write!(f, "could not run the installer: {e}"),
+            InstallError::Download => {
+                write!(f, "could not download the installer, nothing was changed")
             }
+            InstallError::Failed(stderr) if stderr.is_empty() => {
+                write!(f, "the installer stopped with an error")
+            }
+            InstallError::Failed(stderr) => write!(f, "the installer reported:\n{stderr}"),
         }
     }
 }
 
-/// Runs the installer through `sh`, blocking with inherited stdio so the
-/// user sees its output. Prints nothing itself.
+/// Downloads the installer, then runs it through `sh`. They are not piped
+/// together, as that would hide a failed download.
 pub fn run_install() -> Result<(), InstallError> {
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(install_command_line())
-        .status()
+    let script = Command::new("curl")
+        .args(["-LsSf", &github_repo().install_script_url()])
+        .output()
         .map_err(InstallError::Spawn)?;
-    if status.success() {
+    if !script.status.success() {
+        return Err(InstallError::Download);
+    }
+
+    let mut sh = Command::new("sh")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(InstallError::Spawn)?;
+    if let Some(mut stdin) = sh.stdin.take() {
+        // A script that exits early closes the pipe; its exit status says so.
+        let _ = stdin.write_all(&script.stdout);
+    }
+
+    let output = sh.wait_with_output().map_err(InstallError::Spawn)?;
+    if output.status.success() {
         Ok(())
     } else {
-        Err(InstallError::NonZeroExit(status))
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(InstallError::Failed(stderr.trim_end().to_string()))
     }
 }
 
@@ -343,7 +357,7 @@ mod tests {
             let got = parse_latest_release_tag(&resp);
             match (got, expected) {
                 (Ok(tag), Ok(want)) => assert_eq!(tag, want, "{base} {final_url}"),
-                (Err(UpdateCheckError::Parse(_)), Err("parse")) => {}
+                (Err(UpdateCheckError::NoRelease), Err("parse")) => {}
                 (Err(UpdateCheckError::Rejected(s)), Err("rejected")) => assert_eq!(s, status),
                 (got, want) => panic!("{final_url}: got {got:?}, want {want:?}"),
             }
@@ -353,7 +367,7 @@ mod tests {
     #[test]
     fn rejected_display_never_leaks_the_raw_response_body() {
         let rendered = UpdateCheckError::Rejected(404).to_string();
-        assert_eq!(rendered, "GitHub responded with HTTP 404");
+        assert_eq!(rendered, "GitHub returned HTTP 404, try again later");
         assert!(!rendered.contains('{'), "must not echo a raw JSON body");
     }
 
@@ -377,7 +391,7 @@ mod tests {
         );
         assert!(matches!(
             compare_to_latest_tag((0, 1, 0), "not-a-version"),
-            Err(UpdateCheckError::Parse(_))
+            Err(UpdateCheckError::NoRelease)
         ));
     }
 
@@ -392,7 +406,7 @@ mod tests {
                 latest: "v0.2.0".to_string()
             }
             .render("0.1.1"),
-            "⚠ update available — v0.1.1 → v0.2.0"
+            "Updating v0.1.1 → v0.2.0..."
         );
         assert_eq!(
             UpdateStatus::Ahead {
@@ -400,14 +414,6 @@ mod tests {
             }
             .render("0.1.1"),
             "v0.1.1 is ahead of the latest published release (v0.1.0)"
-        );
-    }
-
-    #[test]
-    fn install_command_line_matches_the_readme() {
-        assert_eq!(
-            install_command_line(),
-            "curl -LsSf https://github.com/mhmdsamerdev/tsuzuki/releases/latest/download/tsuzuki-installer.sh | sh"
         );
     }
 }
